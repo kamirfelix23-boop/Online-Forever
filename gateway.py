@@ -1,0 +1,592 @@
+"""Discord selfbot gateway: resilient session, presence manager and DM commands."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import random
+import time
+from collections import deque
+from typing import Any, Optional
+
+import requests
+from websockets.asyncio.client import connect as ws_connect
+from websockets.exceptions import ConnectionClosed
+
+from commands import (
+    HELP_MSG,
+    STATUS_CHANGE_REPLIES,
+    STATUS_LABELS,
+    ParsedCommand,
+    parse_command,
+    status_reply,
+    uptime_reply,
+    validate_status_text,
+)
+from config import Config
+from health import HealthState
+from state import PresenceState, save_state
+
+log = logging.getLogger("online-forever.gateway")
+
+GATEWAY_URL = "wss://gateway.discord.gg"
+GATEWAY_VERSION = "10"
+API_BASE = "https://discord.com/api/v10"
+MAX_GATEWAY_MESSAGE_SIZE = 4 * 1024 * 1024
+MAX_DM_LENGTH = 2000
+DM_CACHE_LIMIT = 64
+
+# Close codes that are worth retrying. Everything else is fatal.
+FATAL_CLOSE_CODES = {4004, 4010, 4011, 4012, 4013, 4014}
+SESSION_RESET_CLOSE_CODES = {4007, 4009}
+
+PRESENCE_WINDOW_SECONDS = 60.0
+PRESENCE_MAX_SENDS = 4
+ACK_TIMEOUT_SECONDS = 20.0
+GATEWAY_HELLO_TIMEOUT = 15.0
+
+
+class FatalGatewayError(Exception):
+    """Token rejected or protocol refused: retrying cannot fix it."""
+
+
+def close_code(exc: BaseException) -> Optional[int]:
+    """Extract a WebSocket close code across websockets legacy/new APIs."""
+    for side in ("rcvd", "sent"):
+        frame = getattr(exc, side, None)
+        code = getattr(frame, "code", None) if frame is not None else None
+        if isinstance(code, int):
+            return code
+    code = getattr(exc, "code", None)  # legacy websockets < 14
+    return code if isinstance(code, int) else None
+
+
+def build_presence_payload(status: str, text: str) -> dict[str, Any]:
+    activities: list[dict[str, Any]] = []
+    if text:
+        activities.append(
+            {
+                "name": "Custom Status",
+                "type": 4,
+                "state": text,
+                "id": "custom",
+            }
+        )
+    return {
+        "op": 3,
+        "d": {
+            "since": 0,
+            "activities": activities,
+            "status": status,
+            "afk": False,
+        },
+    }
+
+
+class DiscordREST:
+    """Synchronous REST helper; every call is dispatched via asyncio.to_thread."""
+
+    def __init__(self, token: str) -> None:
+        self._session = requests.Session()
+        self._session.headers.update(
+            {
+                "Authorization": token,
+                "User-Agent": "OnlineForever/2.0 (selfbot)",
+            }
+        )
+        self._dm_channels: dict[str, str] = {}
+
+    def close(self) -> None:
+        self._session.close()
+
+    def verify_token(self) -> tuple[Optional[str], bool]:
+        """Return (user_id, fatal). Fatal is True only on HTTP 401."""
+        try:
+            resp = self._session.get(f"{API_BASE}/users/@me", timeout=10)
+        except requests.RequestException as exc:
+            log.warning("Token check unreachable: %s", type(exc).__name__)
+            return None, False
+        if resp.status_code == 200:
+            try:
+                return str(resp.json()["id"]), False
+            except (ValueError, KeyError):
+                return None, False
+        if resp.status_code == 401:
+            return None, True
+        log.warning("Token check returned HTTP %s; continuing", resp.status_code)
+        return None, False
+
+    def ping_ms(self) -> Optional[float]:
+        started = time.monotonic()
+        try:
+            resp = self._session.get(f"{API_BASE}/users/@me", timeout=10)
+        except requests.RequestException:
+            return None
+        if resp.status_code != 200:
+            return None
+        return (time.monotonic() - started) * 1000.0
+
+    def _create_dm(self, user_id: str) -> Optional[str]:
+        try:
+            resp = self._session.post(
+                f"{API_BASE}/users/@me/channels",
+                json={"recipient_id": user_id},
+                timeout=10,
+            )
+        except requests.RequestException as exc:
+            log.warning("DM channel creation failed: %s", type(exc).__name__)
+            return None
+        if resp.status_code not in (200, 201):
+            log.warning("DM channel creation returned HTTP %s", resp.status_code)
+            return None
+        try:
+            channel_id = str(resp.json()["id"])
+        except (ValueError, KeyError):
+            return None
+        if len(self._dm_channels) >= DM_CACHE_LIMIT:
+            self._dm_channels.pop(next(iter(self._dm_channels)))
+        self._dm_channels[user_id] = channel_id
+        return channel_id
+
+    def _post_message(self, channel_id: str, content: str) -> requests.Response:
+        return self._session.post(
+            f"{API_BASE}/channels/{channel_id}/messages",
+            json={"content": content[:MAX_DM_LENGTH]},
+            timeout=10,
+        )
+
+    def send_dm(self, user_id: str, content: str) -> bool:
+        if not content:
+            return False
+        channel_id = self._dm_channels.get(user_id) or self._create_dm(user_id)
+        if not channel_id:
+            return False
+        for attempt in range(2):
+            try:
+                resp = self._post_message(channel_id, content)
+            except requests.RequestException as exc:
+                log.warning("DM send failed: %s", type(exc).__name__)
+                return False
+            if resp.status_code in (200, 201):
+                return True
+            if resp.status_code == 404:
+                # Stale DM channel cache: recreate once.
+                self._dm_channels.pop(user_id, None)
+                channel_id = self._create_dm(user_id)
+                if not channel_id:
+                    return False
+                continue
+            if resp.status_code == 429 and attempt == 0:
+                try:
+                    retry_after = float(resp.json().get("retry_after", 1.0))
+                except (ValueError, AttributeError):
+                    retry_after = 1.0
+                time.sleep(min(max(retry_after, 0.5), 5.0))
+                continue
+            log.warning("DM send returned HTTP %s", resp.status_code)
+            return False
+        return False
+
+
+class PresenceSender:
+    """Serializes op 3 presence updates and stays inside Discord's rate window."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._sends: deque[float] = deque()
+
+    def reset(self) -> None:
+        self._sends.clear()
+
+    async def send(self, ws: Any, state: PresenceState) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            while self._sends and now - self._sends[0] > PRESENCE_WINDOW_SECONDS:
+                self._sends.popleft()
+            if len(self._sends) >= PRESENCE_MAX_SENDS:
+                delay = PRESENCE_WINDOW_SECONDS - (now - self._sends[0]) + 0.5
+                log.info("Presence rate window full; waiting %.1fs", delay)
+                await asyncio.sleep(max(0.0, delay))
+                now = time.monotonic()
+                while self._sends and now - self._sends[0] > PRESENCE_WINDOW_SECONDS:
+                    self._sends.popleft()
+            payload = build_presence_payload(state.status, state.text)
+            await ws.send(json.dumps(payload))
+            self._sends.append(time.monotonic())
+
+
+class DiscordGateway:
+    def __init__(
+        self,
+        cfg: Config,
+        state: PresenceState,
+        health: HealthState,
+        rest: DiscordREST,
+        user_id: Optional[str] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.state = state
+        self.health = health
+        self.rest = rest
+        self.user_id = user_id
+
+        self.session_id: Optional[str] = None
+        self.resume_url: Optional[str] = None
+        self.seq: Optional[int] = None
+
+        self.ws: Any = None
+        self.hb_task: Optional[asyncio.Task[None]] = None
+        self.ack_event = asyncio.Event()
+        self.presence = PresenceSender()
+
+    # ------------------------------------------------------------------ helpers
+    def clear_session(self) -> None:
+        self.session_id = None
+        self.resume_url = None
+        self.seq = None
+
+    def _gateway_url(self) -> str:
+        base = (self.resume_url if (self.session_id and self.resume_url) else GATEWAY_URL).rstrip("/")
+        return f"{base}/?v={GATEWAY_VERSION}&encoding=json"
+
+    def _identify_payload(self) -> dict[str, Any]:
+        return {
+            "op": 2,
+            "d": {
+                "token": self.cfg.token,
+                "properties": {
+                    "os": "Windows",
+                    "browser": "Chrome",
+                    "device": "",
+                },
+                "compress": False,
+                "presence": {
+                    "since": 0,
+                    "activities": build_presence_payload(self.state.status, self.state.text)["d"]["activities"],
+                    "status": self.state.status,
+                    "afk": False,
+                },
+            },
+        }
+
+    def _resume_payload(self) -> dict[str, Any]:
+        return {
+            "op": 6,
+            "d": {
+                "token": self.cfg.token,
+                "session_id": self.session_id,
+                "seq": self.seq,
+            },
+        }
+
+    async def _apply_presence(self) -> None:
+        self.health.set_presence(self.state.status, self.state.text)
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            await self.presence.send(ws, self.state)
+        except ConnectionClosed:
+            log.info("Socket closed while sending presence; will re-apply after resume")
+        except Exception as exc:
+            log.warning("Presence update failed: %s: %s", type(exc).__name__, exc)
+
+    def _persist(self) -> None:
+        save_state(self.cfg.state_file, self.state)
+
+    # ---------------------------------------------------------------- heartbeat
+    async def _heartbeat_loop(self, ws: Any, interval: float) -> None:
+        try:
+            await asyncio.sleep(random.uniform(0.0, interval))
+            while True:
+                self.ack_event.clear()
+                sent_at = time.monotonic()
+                await ws.send(json.dumps({"op": 1, "d": self.seq}))
+                try:
+                    await asyncio.wait_for(self.ack_event.wait(), timeout=ACK_TIMEOUT_SECONDS)
+                except asyncio.TimeoutError:
+                    log.warning("Heartbeat ACK timed out; forcing reconnect")
+                    try:
+                        await ws.close(code=4000, reason="heartbeat timeout")
+                    except Exception:
+                        pass
+                    return
+                elapsed = time.monotonic() - sent_at
+                await asyncio.sleep(max(0.0, interval - elapsed))
+        except asyncio.CancelledError:
+            raise
+        except ConnectionClosed:
+            return
+        except Exception as exc:
+            log.warning("Heartbeat loop stopped: %s: %s", type(exc).__name__, exc)
+            return
+
+    async def _stop_heartbeat(self) -> None:
+        task = self.hb_task
+        self.hb_task = None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    # ----------------------------------------------------------------- session
+    async def run_session(self) -> None:
+        resuming = bool(self.session_id and self.resume_url)
+        url = self._gateway_url()
+        self.health.mark_connecting()
+        log.info("Connecting to gateway (%s)", "resume" if resuming else "identify")
+
+        async with ws_connect(
+            url,
+            max_size=MAX_GATEWAY_MESSAGE_SIZE,
+            ping_interval=20,
+            ping_timeout=20,
+            open_timeout=15,
+            close_timeout=5,
+        ) as ws:
+            self.ws = ws
+            self.presence.reset()
+            try:
+                hello_raw = await asyncio.wait_for(ws.recv(), timeout=GATEWAY_HELLO_TIMEOUT)
+                hello = json.loads(hello_raw)
+                if hello.get("op") != 10:
+                    raise RuntimeError(f"expected HELLO (op 10), got op {hello.get('op')}")
+                interval = float(hello["d"]["heartbeat_interval"]) / 1000.0
+                self.health.set_interval(interval)
+
+                self.ack_event.clear()
+                if resuming:
+                    await ws.send(json.dumps(self._resume_payload()))
+                else:
+                    await ws.send(json.dumps(self._identify_payload()))
+
+                self.hb_task = asyncio.create_task(self._heartbeat_loop(ws, interval))
+                await self._receive_loop(ws)
+            finally:
+                self.ws = None
+                await self._stop_heartbeat()
+                self.health.mark_disconnected()
+
+    async def _receive_loop(self, ws: Any) -> None:
+        while True:
+            raw = await ws.recv()
+            data = json.loads(raw)
+            op = data.get("op")
+            seq = data.get("s")
+            if seq is not None:
+                self.seq = int(seq)
+
+            if op == 0:
+                event = data.get("t")
+                payload = data.get("d") or {}
+                if event == "READY":
+                    await self._on_ready(payload)
+                elif event == "RESUMED":
+                    self.health.mark_resumed()
+                    log.info("Session resumed")
+                    await self._apply_presence()
+                elif event == "MESSAGE_CREATE":
+                    await self._on_message_create(payload)
+            elif op == 1:
+                await ws.send(json.dumps({"op": 1, "d": self.seq}))
+            elif op == 7:
+                log.info("Gateway requested reconnect (op 7); resuming")
+                return
+            elif op == 9:
+                resumable = bool(data.get("d"))
+                log.info("INVALID_SESSION (resumable=%s)", resumable)
+                if not resumable:
+                    self.clear_session()
+                return
+            elif op == 11:
+                self.ack_event.set()
+                self.health.mark_heartbeat_ack()
+            elif op == 10:
+                continue
+
+    async def _on_ready(self, payload: dict[str, Any]) -> None:
+        self.session_id = str(payload.get("session_id") or "") or None
+        self.resume_url = str(payload.get("resume_gateway_url") or GATEWAY_URL)
+        user = payload.get("user") or {}
+        if user.get("id"):
+            self.user_id = str(user["id"])
+        self.health.mark_ready(self.user_id or "unknown")
+        log.info("Ready as user %s (session stored)", self.user_id)
+
+    # ---------------------------------------------------------------- commands
+    async def _on_message_create(self, payload: dict[str, Any]) -> None:
+        if payload.get("guild_id") is not None:
+            return  # DMs only
+        author = payload.get("author") or {}
+        author_id = str(author.get("id") or "")
+        if not author_id or author.get("bot"):
+            return
+        # Self-DMs (author == bot account) are allowed when the owner matches,
+        # since the account may message itself on Discord ("notes to self").
+        if self.cfg.owner_id and author_id != self.cfg.owner_id:
+            log.info("Ignored DM from non-owner %s", author_id)
+            return
+
+        parsed = parse_command(payload.get("content") or "")
+        if parsed is None:
+            return
+
+        log.info("Command: %s", parsed.name)
+        self.health.mark_command()
+        try:
+            reply = await self._execute(parsed)
+        except Exception:
+            log.exception("Command handler crashed")
+            reply = "❌ Error interno ejecutando el comando."
+        if reply:
+            await asyncio.to_thread(self.rest.send_dm, author_id, reply)
+
+    async def _execute(self, cmd: ParsedCommand) -> Optional[str]:
+        name = cmd.name
+
+        if name == "set_status":
+            new_status = cmd.arg or "online"
+            if self.state.status == new_status:
+                label = STATUS_LABELS.get(new_status, new_status.upper())
+                return f"ℹ️ Ya estás en **{label}**"
+            self.state.status = new_status
+            self._persist()
+            await self._apply_presence()
+            return STATUS_CHANGE_REPLIES.get(new_status, "✅ Estado actualizado")
+
+        if name == "set_text":
+            cleaned, error = validate_status_text(cmd.arg or "")
+            if error:
+                return error
+            assert cleaned is not None
+            self.state.text = cleaned
+            self._persist()
+            await self._apply_presence()
+            return f"📝 Texto personalizado cambiado a: **{cleaned}**"
+
+        if name == "clear_text":
+            if not self.state.text:
+                return "ℹ️ No hay texto personalizado activo."
+            self.state.text = ""
+            self._persist()
+            await self._apply_presence()
+            return "🧹 Texto personalizado eliminado."
+
+        if name == "status":
+            return status_reply(self.state.status, self.state.text)
+
+        if name == "help":
+            return HELP_MSG
+
+        if name == "ping":
+            ms = await asyncio.to_thread(self.rest.ping_ms)
+            if ms is None:
+                return "❌ No se pudo medir la latencia (API inalcanzable)."
+            return f"🏓 Pong! API: **{ms:.0f} ms**"
+
+        if name == "uptime":
+            uptime, connected, sessions, resumes = self.health.uptime_info()
+            return uptime_reply(uptime, connected, sessions, resumes)
+
+        return "❓ Comando no reconocido. Usa `rezty help`"
+
+
+async def _wait_or_stop(stop: Optional[asyncio.Event], seconds: float) -> None:
+    if stop is None:
+        await asyncio.sleep(seconds)
+        return
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+    except asyncio.TimeoutError:
+        pass
+
+
+async def run_session_guarded(
+    gateway: DiscordGateway, stop: Optional[asyncio.Event]
+) -> bool:
+    """Run one gateway session; returns False when stop was requested."""
+    if stop is None:
+        await gateway.run_session()
+        return True
+    session_task: asyncio.Task[None] = asyncio.create_task(gateway.run_session())
+    stop_task: asyncio.Task[bool] = asyncio.create_task(stop.wait())
+    done, _ = await asyncio.wait(
+        {session_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+    )
+    if stop_task in done and session_task not in done:
+        session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+        return False
+    stop_task.cancel()
+    await asyncio.gather(stop_task, return_exceptions=True)
+    session_task.result()  # re-raise session errors
+    return not stop.is_set()
+
+
+async def run_forever(
+    cfg: Config,
+    state: PresenceState,
+    health: HealthState,
+    rest: DiscordREST,
+    stop: Optional[asyncio.Event] = None,
+) -> int:
+    """Supervisor loop. Returns a process exit code (0 = clean stop)."""
+    user_id, fatal = await asyncio.to_thread(rest.verify_token)
+    if fatal:
+        log.error("Discord rejected DISCORD_TOKEN (HTTP 401). Exiting.")
+        health.mark_fatal("invalid DISCORD_TOKEN (HTTP 401)")
+        return 1
+    if user_id:
+        log.info("Token verified for user %s", user_id)
+    else:
+        log.warning("Token could not be verified now; letting the gateway decide")
+
+    if not cfg.owner_restricted:
+        log.warning(
+            "OWNER_ID is not set: any DM from any user can control this account. "
+            "Set OWNER_ID to lock it down."
+        )
+
+    gateway = DiscordGateway(cfg, state, health, rest, user_id=user_id)
+    health.set_presence(state.status, state.text)
+    attempt = 0
+
+    while not (stop is not None and stop.is_set()):
+        started = time.monotonic()
+        try:
+            keep_going = await run_session_guarded(gateway, stop)
+            if not keep_going:
+                log.info("Stop requested; shutting down")
+                break
+        except FatalGatewayError as exc:
+            log.error("Fatal gateway error: %s", exc)
+            health.mark_fatal(str(exc))
+            return 1
+        except ConnectionClosed as exc:
+            code = close_code(exc)
+            if code in FATAL_CLOSE_CODES:
+                log.error("Gateway closed with fatal code %s. Exiting.", code)
+                health.mark_fatal(f"gateway closed with fatal code {code}")
+                return 1
+            if code in SESSION_RESET_CLOSE_CODES:
+                log.info("Gateway closed (%s); session is no longer resumable", code)
+                gateway.clear_session()
+            else:
+                log.warning("Gateway connection closed (code %s)", code)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Gateway session error: %s: %s", type(exc).__name__, exc)
+
+        health.mark_disconnected()
+        if stop is not None and stop.is_set():
+            break
+
+        elapsed = time.monotonic() - started
+        attempt = attempt + 1 if elapsed < 30.0 else 0
+        cap = min(300.0, 5.0 * (2 ** min(attempt, 6)))
+        wait = random.uniform(1.0, cap) if attempt else random.uniform(0.5, 2.0)
+        log.info("Reconnecting in %.1fs (attempt %s)", wait, attempt)
+        await _wait_or_stop(stop, wait)
+
+    return 0

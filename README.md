@@ -1,57 +1,107 @@
 <div id="Phantom" align="center">
     <h1>Online Forever</h1>
-    <p>Make Your Discord Account 24/7 Online!</p>
-    <img src="https://i.imgur.com/N61T21L.png" height="210">
+    <p>Keep your Discord account online 24/7 — controlled from your DMs.</p>
 </div>
 
 ---
 
-<p align="center">
-<b>⭐ Feel free to star the repository if this helped you!</b>
-</p>
+## What this is
+
+A single Discord user account (selfbot) that holds a persistent gateway session, exposes a presence and custom status, and accepts control commands through direct messages. It is designed to run on [Render](https://render.com) as a Web Service kept alive by [cron-job.org](https://cron-job.org), so your PC can be off.
+
+## Features
+
+- **Resilient gateway**: RESUME support (`session_id` + `resume_gateway_url`), sequence tracking, heartbeat ACK monitoring with forced reconnect on stale sockets, jittered exponential backoff, and fatal close-code handling (4004/4010/4011/4012/4013/4014 stop the process so Render reports the failure).
+- **Reliable presence**: all presence updates are serialized through one sender that stays inside Discord's op 3 window; state is re-applied automatically after every RESUME.
+- **Owner lock**: set `OWNER_ID` and only that account can control the bot.
+- **Persistent state**: status mode and custom text survive restarts in `data/state.json` (override with `STATE_FILE`).
+- **Honest health checks**: `/healthz` returns `200` only when the gateway is READY and heartbeats are fresh, `503` otherwise. `/status` returns full JSON, `/` a human page.
+- **Better commands**: case/emoji-preserving custom status text, 128-char validation, `status`, `remove text`, `ping`, `uptime`, `help`, and both original prefixes (`rezty ` / `rezy `).
+- **No hidden crashes**: invalid tokens exit with code `1`; corrupt state files fall back to env defaults; REST calls retry once on 404/429.
+
+## Environment variables
+
+| Variable | Required | Default | Notes |
+|---|---|---|---|
+| `DISCORD_TOKEN` | yes | — | Your account token. Rejected token (401) stops the process. |
+| `OWNER_ID` | recommended | — | Your numeric Discord user ID. Without it, anyone who DMs the account can control it. |
+| `STATUS_MODE` | no | `online` | `online`, `idle`, `dnd`, `invisible` (alias `offline`). |
+| `STATUS_TEXT` | no | `Online 24/7` | Custom status text, capped at 128 characters. |
+| `PORT` | no | `8080` | Render sets this automatically. |
+| `STATE_FILE` | no | `data/state.json` | Where desired state is persisted. |
+
+## Commands (via DM to the account)
+
+Prefix `rezty ` or `rezy `. Keywords are case-insensitive; custom status text keeps its original case and emoji.
+
+| Command | Action |
+|---|---|
+| `rezty on` / `rezty online` | Online |
+| `rezty idle` | Idle |
+| `rezty dnd` | Do Not Disturb |
+| `rezty offline` | Invisible |
+| `rezty status: some text` | Set custom status text (max 128) |
+| `rezty status clear` | Remove custom status text |
+| `rezty status` | Show current mode and text |
+| `rezty ping` | Measure Discord API latency |
+| `rezty uptime` | Process uptime, connection time, session/resume counts |
+| `rezty help` | Full command list |
+
+## HTTP endpoints
+
+- `GET /healthz` — `200` JSON when online and heartbeats fresh, `503` otherwise. Point cron-job.org here.
+- `GET /status` — always `200`, full JSON snapshot (ready, fresh, user_id, status, text, uptime, sessions, resumes, fatal_error).
+- `GET /` — plain text human summary.
+
+## Deploy on Render
+
+`render.yaml` is a blueprint for a free Web Service. Push the repo, then in Render: **New → Blueprint** and select the repository. Fill the `DISCORD_TOKEN` (and `OWNER_ID`) secrets in the dashboard. Do **not** create the old Worker service; a worker does not expose HTTP and cannot be pinged. Delete any existing `discord-selfbot` Worker + cron-job before switching.
+
+> Free Web Services sleep after ~15 minutes without inbound traffic and have a monthly instance-hour cap. A cron-job.org ping every 5 minutes keeps it awake.
+
+## Setup with cron-job.org
+
+1. After Render deploys, open `https://<your-service>.onrender.com/healthz`. It should return `200` JSON with `"ready": true`.
+2. On cron-job.org create a job:
+   - **URL**: `https://<your-service>.onrender.com/healthz`
+   - **Schedule**: every 5 minutes
+   - **Request method**: GET
+3. In the job's **Notifications**, enable failure alerts and/or a webhook. To auto-recover from a stuck process, set **Success response must contain**: `"ok":true` — a `503` then counts as failure. If you want Render to redeploy on failure, use a **Deploy Hook** URL in the notification webhook.
+4. Point monitoring at `/healthz`, not `/` — `/` always returns `200` and will hide a dead gateway.
+
+## Local run
+
+```bash
+pip install -r requirements.txt
+set DISCORD_TOKEN=...   # PowerShell: $env:DISCORD_TOKEN="..."
+set OWNER_ID=...
+python main.py
+```
+
+Health endpoints are on `http://localhost:8080`.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
+```
+
+32 tests cover config validation, command parsing, state persistence, HTTP health endpoints, identify/resume/re-identify flow, presence updates, heartbeat timeout, owner filtering, and fatal close handling.
+
+## Project layout
+
+```
+main.py        entrypoint: logging, health server, shutdown
+config.py      env parsing and limits
+commands.py    pure command parser, validation, reply formatting
+state.py       atomic JSON persistence for presence state
+gateway.py     Discord gateway supervisor, presence sender, DM dispatcher, REST
+health.py      HealthState and threaded HTTP server
+tests/         unit and gateway tests with a fake WebSocket server
+```
 
 ## Disclaimer
-By using this code, you are automating your Discord Account. This is against Discord's Terms of Service and Community Guidelines. If not used properly, your account(s) might get suspended or terminated by Discord. I, the developer, am not responsible for any consequences that may arise from the use of this code. Use this software at your own risk and responsibility. Learn more about <a href="https://discord.com/terms">Discord's Terms of Service</a> and <a href="https://discord.com/guidelines">Community Guidelines</a>.
-#### This repository is in no way affiliated with, authorized, maintained, sponsored, or endorsed by Discord Inc. (discord.com) or any of its affiliates or subsidiaries.
 
-## Warning
-**DO <ins>NOT</ins> GIVE YOUR DISCORD TOKEN TO ANYONE.**
-#### Giving your token to someone else will give them the ability to log into your account without the password or 2FA.
+By using this code, you are automating your Discord Account. This is against Discord's Terms of Service and Community Guidelines. If not used properly, your account(s) might get suspended or terminated by Discord. The author is not responsible for any consequences that may arise from the use of this code. Use at your own risk.
 
----
-
-## ✨ Features
-- Secure [🔒]
-- Supports Custom Status
-- Account will stay 24/7 online
-- Supports all three status modes (Online, Idle, Do Not Disturb)
-- Can be used on any platform that supports [Python](https://python.org)
-
----
-
-## 🔎 Obtaining Your Token
-You will need an user token inorder to use this code. You can obtain it by doing the following:
-1. Logging in to your discord account
-2. Pressing `Ctrl+Shift+I` to open Chrome Developer Tools
-3. Go to the `Network` Tab
-4. Keep it open and refresh the page
-5. Type `/api` in the filter search box
-6. Click the entry that has `science` as the `Name`
-7. On the sub-menu, go to `Headers`
-8. Scroll down till you see an entry named `Authorization`. Copy the line next to it.
-9. This is your token. <ins>**DO NOT GIVE IT TO ANYONE**</ins>.
-
----
-
-## 🛠️ Installation
-
-1. Install [Python](https://python.org/downloads) on your machine (Make sure you add it to [PATH](https://i.imgur.com/Ukl6HdQ.png))
-3. Download the repository and extract it
-4. Open the `main.py` file and modify both the status mode and custom status, if you want to make any adjustments
-5. Save the file
-6. Open command prompt inside the folder and run `pip install -r requirements.txt`
-7. Once the packages are downloaded, either double-click the `main.py` file in order to run it or open command prompt and run `python main.py`
-
----
-
-<p align="center">Online Forever is licensed under <a href="https://github.com/SealedSaucer/Online-Forever/blob/main/LICENSE">GNU General Public License</a> ❤️</p>
+This repository is in no way affiliated with, authorized, maintained, sponsored, or endorsed by Discord Inc.
