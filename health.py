@@ -165,7 +165,8 @@ class HealthHandler(BaseHTTPRequestHandler):
 
         if path == "/healthz":
             code = 200 if snapshot["ok"] else 503
-            body = json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
+            # Compact JSON so cron-job.org's `"ok":true` substring check matches.
+            body = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self._send(code, body, "application/json; charset=utf-8", head_only)
             return
 

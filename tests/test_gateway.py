@@ -1,0 +1,407 @@
+"""Gateway behaviour tests with a fake WebSocket server and fake REST layer."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from websockets.exceptions import ConnectionClosed  # noqa: E402
+
+from config import load_config  # noqa: E402
+from gateway import (  # noqa: E402
+    DiscordGateway,
+    build_presence_payload,
+    close_code,
+    run_forever,
+)
+from health import HealthState  # noqa: E402
+from state import PresenceState, load_state  # noqa: E402
+
+HELLO = {"op": 10, "d": {"heartbeat_interval": 20000}}
+READY = {
+    "op": 0,
+    "s": 1,
+    "t": "READY",
+    "d": {
+        "session_id": "sess-1",
+        "resume_gateway_url": "wss://resume.example",
+        "user": {"id": "1"},
+    },
+}
+
+
+def message(author_id: str, content: str, guild_id=None):
+    return {
+        "op": 0,
+        "s": 2,
+        "t": "MESSAGE_CREATE",
+        "d": {
+            "author": {"id": author_id, "bot": False},
+            "content": content,
+            "guild_id": guild_id,
+        },
+    }
+
+
+class FakeWS:
+    def __init__(self, inbox: asyncio.Queue):
+        self.inbox = inbox
+        self.sent: list[dict] = []
+
+    async def recv(self) -> str:
+        item = await self.inbox.get()
+        if isinstance(item, Exception):
+            raise item
+        return json.dumps(item)
+
+    async def send(self, raw: str) -> None:
+        self.sent.append(json.loads(raw))
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closed_with = (code, reason)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class FakeConnector:
+    def __init__(self):
+        self.plans: list[asyncio.Queue] = []
+        self.sockets: list[FakeWS] = []
+        self.urls: list[str] = []
+
+    def queue(self, *items) -> None:
+        q: asyncio.Queue = asyncio.Queue()
+        for item in items:
+            q.put_nowait(item)
+        self.plans.append(q)
+
+    def __call__(self, url, **kwargs):
+        self.urls.append(url)
+        self.sockets.append(FakeWS(self.plans.pop(0)))
+        return self.sockets[-1]
+
+
+class FakeREST:
+    def __init__(self, user_id="1", fatal=False):
+        self.user_id = user_id
+        self.fatal = fatal
+        self.dms: list[tuple[str, str]] = []
+
+    def verify_token(self):
+        return self.user_id, self.fatal
+
+    def ping_ms(self):
+        return 12.3
+
+    def send_dm(self, user_id, content):
+        self.dms.append((user_id, content))
+        return True
+
+    def close(self):
+        return None
+
+
+class PresencePayloadTests(unittest.TestCase):
+    def test_payload_shapes(self):
+        with_text = build_presence_payload("dnd", "Busy")
+        self.assertEqual(with_text["op"], 3)
+        self.assertEqual(with_text["d"]["status"], "dnd")
+        self.assertEqual(with_text["d"]["activities"][0]["state"], "Busy")
+
+        empty = build_presence_payload("invisible", "")
+        self.assertEqual(empty["d"]["activities"], [])
+
+    def test_close_code(self):
+        class Frame:
+            def __init__(self, code):
+                self.code = code
+
+        self.assertEqual(close_code(ConnectionClosed(Frame(4004), None)), 4004)
+        self.assertIsNone(close_code(RuntimeError("x")))
+
+
+class GatewaySessionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_file = os.path.join(self.tmp.name, "state.json")
+        self.cfg = load_config(
+            {
+                "DISCORD_TOKEN": "tok",
+                "OWNER_ID": "1",
+                "STATUS_MODE": "online",
+                "STATUS_TEXT": "Old",
+                "STATE_FILE": self.state_file,
+            }
+        )
+        self.health = HealthState()
+        self.rest = FakeREST()
+        self.conn = FakeConnector()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_gateway(self, state):
+        return DiscordGateway(self.cfg, state, self.health, self.rest, user_id="1")
+
+    async def test_identify_commands_and_owner_only(self):
+        self.conn.queue(
+            HELLO,
+            READY,
+            message("1", "rezty status: New Text 🌙"),
+            message("2", "rezty dnd"),  # non-owner: ignored
+            message("1", "rezty dnd", guild_id="99"),  # guild: ignored
+            message("1", "rezty ping"),
+            message("1", "rezty help"),
+            message("1", "just chatting"),
+            {"op": 7},
+        )
+        gateway = self.make_gateway(PresenceState("online", "Old"))
+
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        url = self.conn.urls[0]
+        self.assertIn("gateway.discord.gg/?v=10&encoding=json", url)
+
+        sock = self.conn.sockets[0]
+        self.assertEqual(sock.sent[0]["op"], 2)
+        identify = sock.sent[0]["d"]
+        self.assertEqual(identify["token"], "tok")
+        self.assertEqual(identify["presence"]["status"], "online")
+        self.assertEqual(identify["presence"]["activities"][0]["state"], "Old")
+
+        # Presence op 3 keeps the original case and emoji.
+        op3 = [m for m in sock.sent if m["op"] == 3]
+        self.assertEqual(len(op3), 1)
+        self.assertEqual(op3[0]["d"]["activities"][0]["state"], "New Text 🌙")
+
+        # State persisted to disk.
+        self.assertEqual(
+            load_state(self.state_file, "online", "x"),
+            PresenceState("online", "New Text 🌙"),
+        )
+
+        # Only the owner got replies, and only for valid commands.
+        self.assertEqual(len(self.rest.dms), 3)
+        self.assertTrue(all(uid == "1" for uid, _ in self.rest.dms))
+        self.assertIn("New Text 🌙", self.rest.dms[0][1])
+        self.assertIn("12 ms", self.rest.dms[1][1])
+        self.assertIn("rezty", self.rest.dms[2][1])
+
+        snapshot = self.health.snapshot()
+        self.assertFalse(snapshot["ok"])  # socket closed at end of session
+        self.assertFalse(snapshot["ready"])
+        self.assertEqual(snapshot["user_id"], "1")
+        self.assertEqual(snapshot["text"], "New Text 🌙")
+        self.assertEqual(gateway.session_id, "sess-1")
+        self.assertEqual(gateway.resume_url, "wss://resume.example")
+
+    async def test_status_and_clear_flow(self):
+        self.conn.queue(
+            HELLO,
+            READY,
+            message("1", "rezty invisible"),
+            message("1", "rezty status"),
+            message("1", "rezty status clear"),
+            message("1", "rezty status clear"),
+            message("1", "rezty bogus"),
+            {"op": 7},
+        )
+        gateway = self.make_gateway(PresenceState("online", "Old"))
+
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        replies = [content for _, content in self.rest.dms]
+        self.assertIn("INVISIBLE", replies[0])
+        self.assertIn("INVISIBLE", replies[1])
+        self.assertIn("Old", replies[1])
+        self.assertIn("eliminado", replies[2])
+        self.assertIn("No hay", replies[3])
+        self.assertIn("no reconocido", replies[4])
+
+        op3 = [m for m in self.conn.sockets[0].sent if m["op"] == 3]
+        statuses = [m["d"]["status"] for m in op3]
+        self.assertEqual(statuses, ["invisible", "invisible"])
+        self.assertEqual(op3[1]["d"]["activities"], [])
+        self.assertEqual(gateway.state, PresenceState("invisible", ""))
+
+    async def test_resume_uses_stored_session_and_reapplies_presence(self):
+        self.conn.queue(HELLO, READY, {"op": 7})
+        gateway = self.make_gateway(PresenceState("idle", "Back soon"))
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        # Second connection: should go to resume URL and send op 6.
+        self.conn.queue(HELLO, {"op": 0, "s": 3, "t": "RESUMED", "d": {}}, {"op": 7})
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        self.assertEqual(
+            self.conn.urls[1], "wss://resume.example/?v=10&encoding=json"
+        )
+        sock = self.conn.sockets[1]
+        self.assertEqual(sock.sent[0]["op"], 6)
+        self.assertEqual(sock.sent[0]["d"]["session_id"], "sess-1")
+        self.assertEqual(sock.sent[0]["d"]["seq"], 1)
+        # Presence re-applied after RESUME.
+        op3 = [m for m in sock.sent if m["op"] == 3]
+        self.assertEqual(len(op3), 1)
+        self.assertEqual(op3[0]["d"]["status"], "idle")
+        self.assertEqual(self.health.snapshot()["resumes"], 1)
+        self.assertEqual(self.health.snapshot()["sessions"], 2)
+
+    async def test_invalid_session_non_resumable_clears_and_reidentifies(self):
+        self.conn.queue(HELLO, READY, {"op": 7})
+        gateway = self.make_gateway(PresenceState("online", ""))
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+        self.assertEqual(gateway.session_id, "sess-1")
+
+        self.conn.queue(HELLO, {"op": 9, "d": False})
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+        self.assertIsNone(gateway.session_id)
+        self.assertIsNone(gateway.resume_url)
+        self.assertIsNone(gateway.seq)
+
+        self.conn.queue(HELLO, READY, {"op": 7})
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+        self.assertIn("gateway.discord.gg/?v=10", self.conn.urls[2])
+        self.assertEqual(self.conn.sockets[2].sent[0]["op"], 2)
+
+    async def test_reconnect_after_socket_close(self):
+        class ClosingFrame:
+            code = 4000
+
+        self.conn.queue(HELLO, ConnectionClosed(ClosingFrame(), None))
+        gateway = self.make_gateway(PresenceState("online", ""))
+        with patch("gateway.ws_connect", self.conn):
+            with self.assertRaises(ConnectionClosed):
+                await gateway.run_session()
+        self.assertFalse(self.health.snapshot()["ok"])
+
+
+class HeartbeatTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = load_config({"DISCORD_TOKEN": "tok", "STATE_FILE": os.path.join(self.tmp.name, "s.json")})
+        self.health = HealthState()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    async def test_heartbeat_sends_seq_and_waits_for_ack(self):
+        ws = FakeWS(asyncio.Queue())
+        gateway = DiscordGateway(self.cfg, PresenceState("online", ""), self.health, FakeREST(), user_id="1")
+        gateway.seq = 42
+        task = asyncio.create_task(gateway._heartbeat_loop(ws, 0.05))
+        try:
+            for _ in range(2):
+                for _ in range(200):
+                    if ws.sent:
+                        break
+                    await asyncio.sleep(0.005)
+                self.assertTrue(ws.sent, "heartbeat was not sent")
+                self.assertEqual(ws.sent[0], {"op": 1, "d": 42})
+                ws.sent.clear()
+                gateway.ack_event.set()
+                await asyncio.sleep(0.07)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_heartbeat_timeout_closes_socket_with_4000(self):
+        ws = FakeWS(asyncio.Queue())
+        gateway = DiscordGateway(self.cfg, PresenceState("online", ""), self.health, FakeREST(), user_id="1")
+        with patch("gateway.ACK_TIMEOUT_SECONDS", 0.05):
+            await asyncio.wait_for(gateway._heartbeat_loop(ws, 0.01), timeout=2)
+        self.assertEqual(ws.sent[0], {"op": 1, "d": None})
+        self.assertEqual(ws.closed_with[0], 4000)
+
+    async def test_session_heartbeat_replies_to_op1(self):
+        header = {"op": 10, "d": {"heartbeat_interval": 25}}
+        conn = FakeConnector()
+        conn.queue(header, READY, {"op": 1, "d": None}, {"op": 7})
+        gateway = DiscordGateway(self.cfg, PresenceState("online", ""), self.health, FakeREST(), user_id="1")
+        with patch("gateway.ws_connect", conn):
+            await gateway.run_session()
+        sock = conn.sockets[0]
+        op1 = [m for m in sock.sent if m["op"] == 1]
+        self.assertTrue(op1)
+        self.assertEqual(op1[0]["d"], 1)
+
+
+class SupervisorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fatal_token_exits_immediately(self):
+        health = HealthState()
+        rest = FakeREST(user_id="1", fatal=True)
+        cfg = load_config({"DISCORD_TOKEN": "bad"})
+        conn = FakeConnector()
+        with patch("gateway.ws_connect", conn):
+            code = await run_forever(cfg, PresenceState("online", ""), health, rest)
+        self.assertEqual(code, 1)
+        self.assertIn("401", health.snapshot()["fatal_error"])
+        self.assertEqual(conn.urls, [])
+
+    async def test_fatal_close_code_stops_supervisor(self):
+        class ClosingFrame:
+            code = 4004
+
+        conn = FakeConnector()
+        conn.queue(HELLO, ConnectionClosed(ClosingFrame(), None))
+        health = HealthState()
+        cfg = load_config({"DISCORD_TOKEN": "tok", "OWNER_ID": "1"})
+        with patch("gateway.ws_connect", conn):
+            code = await run_forever(
+                cfg, PresenceState("online", ""), health, FakeREST()
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("4004", health.snapshot()["fatal_error"])
+        self.assertEqual(len(conn.urls), 1)
+
+    async def test_stop_event_exits_cleanly_and_reapplies_after_reconnect(self):
+        stop = asyncio.Event()
+
+        async def stopper():
+            await asyncio.sleep(0.25)
+            stop.set()
+
+        conn = FakeConnector()
+        conn.queue(HELLO, ConnectionClosed(type("F", (), {"code": 4000})(), None))
+        conn.queue(HELLO, READY, {"op": 7})
+        health = HealthState()
+        cfg = load_config(
+            {
+                "DISCORD_TOKEN": "tok",
+                "OWNER_ID": "1",
+                "STATUS_FILE": "",
+            }
+        )
+        task = asyncio.create_task(stopper())
+        with patch("gateway.ws_connect", conn), patch(
+            "gateway.random.uniform", side_effect=lambda a, b: 0.05
+        ):
+            code = await asyncio.wait_for(
+                run_forever(cfg, PresenceState("online", "Hi"), health, FakeREST(), stop=stop),
+                timeout=5,
+            )
+        await task
+        self.assertEqual(code, 0)
+        self.assertGreaterEqual(len(conn.urls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
