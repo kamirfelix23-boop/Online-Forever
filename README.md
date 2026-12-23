@@ -17,7 +17,7 @@ A single Discord user account (selfbot) that holds a persistent gateway session,
 - **Persistent state**: status mode and custom text survive restarts in `data/state.json` (override with `STATE_FILE`).
 - **Honest health checks**: `/healthz` returns `200` only when the gateway is READY and heartbeats are fresh, `503` otherwise. `/status` returns full JSON, `/` a human page.
 - **Better commands**: case/emoji-preserving custom status text, 128-char validation, aliases (`text`, `estado`, `clear`), diagnostics (`diag`/`health`), manual reconnect (`reconnect` RESUME / `reset` fresh IDENTIFY), `ping`, `uptime`, `help`, and both original prefixes (`rezty ` / `rezy `).
-- **No hidden crashes**: invalid tokens exit with code `1`; corrupt state files fall back to env defaults; REST calls retry once on 404/429.
+- **No hidden crashes**: invalid tokens exit with code `1`; corrupt state files fall back to env defaults; REST calls use bounded retries (3 attempts) for 429/5xx and transport errors, honour Discord's `retry_after` (clamped to 60 s), and recreate stale DM channels once on 404.
 
 ## Environment variables
 
@@ -89,7 +89,7 @@ Health endpoints are on `http://localhost:8080`.
 python -m unittest discover -s tests
 ```
 
-38 tests cover config validation, command parsing (including the `text`/`estado`/`clear`/`diag`/`reconnect`/`reset` aliases), diagnostics formatting, state persistence, HTTP health endpoints, identify/resume/re-identify flow, presence updates, heartbeat timeout, owner filtering, and fatal close handling.
+50 tests cover config validation, command parsing (including the `text`/`estado`/`clear`/`diag`/`reconnect`/`reset` aliases), diagnostics formatting, state persistence, REST retry and DM recovery paths, HTTP health endpoints, identify/resume/re-identify flow, presence updates, heartbeat timeout, owner filtering, malformed gateway frames, and fatal close handling.
 
 ## Project layout
 

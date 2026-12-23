@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import time
 from collections import deque
@@ -46,6 +47,11 @@ PRESENCE_WINDOW_SECONDS = 60.0
 PRESENCE_MAX_SENDS = 4
 ACK_TIMEOUT_SECONDS = 20.0
 GATEWAY_HELLO_TIMEOUT = 15.0
+
+REST_ATTEMPTS = 3
+REST_BACKOFF_SECONDS = 0.5
+MAX_RETRY_AFTER_SECONDS = 60.0
+MAX_RECONNECT_BACKOFF_SECONDS = 60.0
 
 
 class FatalGatewayError(Exception):
@@ -101,17 +107,71 @@ class DiscordREST:
     def close(self) -> None:
         self._session.close()
 
+    @staticmethod
+    def _retry_after(resp: requests.Response) -> float:
+        seconds = 1.0
+        try:
+            body = resp.json()
+            if isinstance(body, dict) and body.get("retry_after") is not None:
+                seconds = float(body["retry_after"])
+        except (ValueError, TypeError, AttributeError):
+            pass
+        if not math.isfinite(seconds):
+            seconds = 1.0
+        return min(max(seconds, 0.5), MAX_RETRY_AFTER_SECONDS)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        json_body: Optional[dict[str, Any]] = None,
+    ) -> Optional[requests.Response]:
+        """Perform one REST call with bounded retries for 429, 5xx and transport errors.
+
+        Returns the last response for non-retryable statuses, or None when every
+        attempt raised a transport error.
+        """
+        url = path if path.startswith("http") else f"{API_BASE}{path}"
+        for attempt in range(REST_ATTEMPTS):
+            last = attempt + 1 >= REST_ATTEMPTS
+            try:
+                resp = self._session.request(
+                    method, url, json=json_body, timeout=10
+                )
+            except requests.RequestException as exc:
+                log.warning("%s %s failed: %s", method, path, type(exc).__name__)
+                if not last:
+                    time.sleep(REST_BACKOFF_SECONDS * (2 ** attempt))
+                    continue
+                return None
+            if resp.status_code == 429 and not last:
+                delay = self._retry_after(resp)
+                log.warning("%s %s rate limited; retrying in %.2fs", method, path, delay)
+                time.sleep(delay)
+                continue
+            if resp.status_code >= 500 and not last:
+                delay = REST_BACKOFF_SECONDS * (2 ** attempt)
+                log.warning(
+                    "%s %s returned HTTP %s; retrying in %.2fs",
+                    method,
+                    path,
+                    resp.status_code,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            return resp
+        return None
+
     def verify_token(self) -> tuple[Optional[str], bool]:
         """Return (user_id, fatal). Fatal is True only on HTTP 401."""
-        try:
-            resp = self._session.get(f"{API_BASE}/users/@me", timeout=10)
-        except requests.RequestException as exc:
-            log.warning("Token check unreachable: %s", type(exc).__name__)
+        resp = self._request("GET", "/users/@me")
+        if resp is None:
             return None, False
         if resp.status_code == 200:
             try:
                 return str(resp.json()["id"]), False
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, TypeError):
                 return None, False
         if resp.status_code == 401:
             return None, True
@@ -120,41 +180,34 @@ class DiscordREST:
 
     def ping_ms(self) -> Optional[float]:
         started = time.monotonic()
-        try:
-            resp = self._session.get(f"{API_BASE}/users/@me", timeout=10)
-        except requests.RequestException:
-            return None
-        if resp.status_code != 200:
+        resp = self._request("GET", "/users/@me")
+        if resp is None or resp.status_code != 200:
             return None
         return (time.monotonic() - started) * 1000.0
 
     def _create_dm(self, user_id: str) -> Optional[str]:
-        try:
-            resp = self._session.post(
-                f"{API_BASE}/users/@me/channels",
-                json={"recipient_id": user_id},
-                timeout=10,
-            )
-        except requests.RequestException as exc:
-            log.warning("DM channel creation failed: %s", type(exc).__name__)
+        resp = self._request(
+            "POST", "/users/@me/channels", {"recipient_id": user_id}
+        )
+        if resp is None:
             return None
         if resp.status_code not in (200, 201):
             log.warning("DM channel creation returned HTTP %s", resp.status_code)
             return None
         try:
             channel_id = str(resp.json()["id"])
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, TypeError):
             return None
         if len(self._dm_channels) >= DM_CACHE_LIMIT:
             self._dm_channels.pop(next(iter(self._dm_channels)))
         self._dm_channels[user_id] = channel_id
         return channel_id
 
-    def _post_message(self, channel_id: str, content: str) -> requests.Response:
-        return self._session.post(
-            f"{API_BASE}/channels/{channel_id}/messages",
-            json={"content": content[:MAX_DM_LENGTH]},
-            timeout=10,
+    def _post_message(self, channel_id: str, content: str) -> Optional[requests.Response]:
+        return self._request(
+            "POST",
+            f"/channels/{channel_id}/messages",
+            {"content": content[:MAX_DM_LENGTH]},
         )
 
     def send_dm(self, user_id: str, content: str) -> bool:
@@ -164,26 +217,17 @@ class DiscordREST:
         if not channel_id:
             return False
         for attempt in range(2):
-            try:
-                resp = self._post_message(channel_id, content)
-            except requests.RequestException as exc:
-                log.warning("DM send failed: %s", type(exc).__name__)
+            resp = self._post_message(channel_id, content)
+            if resp is None:
                 return False
             if resp.status_code in (200, 201):
                 return True
-            if resp.status_code == 404:
+            if resp.status_code == 404 and attempt == 0:
                 # Stale DM channel cache: recreate once.
                 self._dm_channels.pop(user_id, None)
                 channel_id = self._create_dm(user_id)
                 if not channel_id:
                     return False
-                continue
-            if resp.status_code == 429 and attempt == 0:
-                try:
-                    retry_after = float(resp.json().get("retry_after", 1.0))
-                except (ValueError, AttributeError):
-                    retry_after = 1.0
-                time.sleep(min(max(retry_after, 0.5), 5.0))
                 continue
             log.warning("DM send returned HTTP %s", resp.status_code)
             return False
@@ -242,6 +286,7 @@ class DiscordGateway:
         self.presence = PresenceSender()
         self._requested_reconnect: Optional[str] = None
         self._fast_reconnect = False
+        self._command_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ helpers
     def clear_session(self) -> None:
@@ -464,13 +509,14 @@ class DiscordGateway:
 
         log.info("Command: %s", parsed.name)
         self.health.mark_command()
-        try:
-            reply = await self._execute(parsed)
-        except Exception:
-            log.exception("Command handler crashed")
-            reply = "❌ Error interno ejecutando el comando."
-        if reply:
-            await asyncio.to_thread(self.rest.send_dm, author_id, reply)
+        async with self._command_lock:
+            try:
+                reply = await self._execute(parsed)
+            except Exception:
+                log.exception("Command handler crashed")
+                reply = "❌ Error interno ejecutando el comando."
+            if reply:
+                await asyncio.to_thread(self.rest.send_dm, author_id, reply)
 
     async def _execute(self, cmd: ParsedCommand) -> Optional[str]:
         name = cmd.name
@@ -632,7 +678,9 @@ async def run_forever(
             log.info("Reconnecting now (%.2fs) as requested", wait)
         else:
             attempt = attempt + 1 if elapsed < 30.0 else 0
-            cap = min(300.0, 5.0 * (2 ** min(attempt, 6)))
+            cap = min(
+                MAX_RECONNECT_BACKOFF_SECONDS, 5.0 * (2 ** min(attempt, 6))
+            )
             wait = random.uniform(1.0, cap) if attempt else random.uniform(0.5, 2.0)
             log.info("Reconnecting in %.1fs (attempt %s)", wait, attempt)
         await _wait_or_stop(stop, wait)
