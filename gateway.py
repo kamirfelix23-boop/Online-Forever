@@ -45,6 +45,9 @@ SESSION_RESET_CLOSE_CODES = {4007, 4009}
 
 PRESENCE_WINDOW_SECONDS = 60.0
 PRESENCE_MAX_SENDS = 4
+# Re-assert presence periodically: Discord drops a gateway-set custom status
+# when another session (official client) updates the account's presence.
+PRESENCE_REFRESH_SECONDS = 60.0
 ACK_TIMEOUT_SECONDS = 20.0
 GATEWAY_HELLO_TIMEOUT = 15.0
 
@@ -83,7 +86,7 @@ def build_presence_payload(status: str, text: str) -> dict[str, Any]:
     return {
         "op": 3,
         "d": {
-            "since": 0,
+            "since": None,
             "activities": activities,
             "status": status,
             "afk": False,
@@ -282,6 +285,7 @@ class DiscordGateway:
 
         self.ws: Any = None
         self.hb_task: Optional[asyncio.Task[None]] = None
+        self.presence_task: Optional[asyncio.Task[None]] = None
         self.ack_event = asyncio.Event()
         self.presence = PresenceSender()
         self._requested_reconnect: Optional[str] = None
@@ -317,7 +321,7 @@ class DiscordGateway:
                 },
                 "compress": False,
                 "presence": {
-                    "since": 0,
+                    "since": None,
                     "activities": build_presence_payload(self.state.status, self.state.text)["d"]["activities"],
                     "status": self.state.status,
                     "afk": False,
@@ -384,6 +388,30 @@ class DiscordGateway:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    async def _stop_presence_refresh(self) -> None:
+        task = self.presence_task
+        self.presence_task = None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _presence_refresh_loop(self, ws: Any) -> None:
+        """Re-send op 3 on a timer so the custom status stays visible."""
+        try:
+            while True:
+                await asyncio.sleep(PRESENCE_REFRESH_SECONDS)
+                if self.ws is not ws:
+                    return
+                self.health.set_presence(self.state.status, self.state.text)
+                await self.presence.send(ws, self.state)
+        except asyncio.CancelledError:
+            raise
+        except ConnectionClosed:
+            return
+        except Exception as exc:
+            log.warning("Presence refresh loop stopped: %s: %s", type(exc).__name__, exc)
+            return
+
     # ----------------------------------------------------------------- session
     async def run_session(self) -> None:
         resuming = bool(self.session_id and self.resume_url)
@@ -416,9 +444,11 @@ class DiscordGateway:
                     await ws.send(json.dumps(self._identify_payload()))
 
                 self.hb_task = asyncio.create_task(self._heartbeat_loop(ws, interval))
+                self.presence_task = asyncio.create_task(self._presence_refresh_loop(ws))
                 await self._receive_loop(ws)
             finally:
                 self.ws = None
+                await self._stop_presence_refresh()
                 await self._stop_heartbeat()
                 self.health.mark_disconnected()
 
@@ -488,6 +518,9 @@ class DiscordGateway:
             self.user_id = str(user["id"])
         self.health.mark_ready(self.user_id or "unknown")
         log.info("Ready as user %s (session stored)", self.user_id)
+        # IDENTIFY presence is not reliably applied to user accounts; send op 3
+        # explicitly once the session is READY.
+        await self._apply_presence()
 
     # ---------------------------------------------------------------- commands
     async def _on_message_create(self, payload: dict[str, Any]) -> None:

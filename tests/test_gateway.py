@@ -126,6 +126,7 @@ class PresencePayloadTests(unittest.TestCase):
         with_text = build_presence_payload("dnd", "Busy")
         self.assertEqual(with_text["op"], 3)
         self.assertEqual(with_text["d"]["status"], "dnd")
+        self.assertIsNone(with_text["d"]["since"])
         self.assertEqual(with_text["d"]["activities"][0]["state"], "Busy")
 
         empty = build_presence_payload("invisible", "")
@@ -190,10 +191,11 @@ class GatewaySessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(identify["presence"]["status"], "online")
         self.assertEqual(identify["presence"]["activities"][0]["state"], "Old")
 
-        # Presence op 3 keeps the original case and emoji.
+        # Presence op 3: explicit apply on READY, then the text command.
         op3 = [m for m in sock.sent if m["op"] == 3]
-        self.assertEqual(len(op3), 1)
-        self.assertEqual(op3[0]["d"]["activities"][0]["state"], "New Text 🌙")
+        self.assertEqual(len(op3), 2)
+        self.assertEqual(op3[0]["d"]["activities"][0]["state"], "Old")
+        self.assertEqual(op3[1]["d"]["activities"][0]["state"], "New Text 🌙")
 
         # State persisted to disk.
         self.assertEqual(
@@ -241,9 +243,15 @@ class GatewaySessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("no reconocido", replies[4])
 
         op3 = [m for m in self.conn.sockets[0].sent if m["op"] == 3]
-        statuses = [m["d"]["status"] for m in op3]
-        self.assertEqual(statuses, ["invisible", "invisible"])
-        self.assertEqual(op3[1]["d"]["activities"], [])
+        # READY applies current presence (online/Old), then invisible keeps
+        # the text, then clear empties it.
+        self.assertEqual(
+            [m["d"]["status"] for m in op3],
+            ["online", "invisible", "invisible"],
+        )
+        self.assertEqual(op3[0]["d"]["activities"][0]["state"], "Old")
+        self.assertEqual(op3[1]["d"]["activities"][0]["state"], "Old")
+        self.assertEqual(op3[2]["d"]["activities"], [])
         self.assertEqual(gateway.state, PresenceState("invisible", ""))
 
     async def test_text_estado_diag_flow(self):
@@ -273,8 +281,9 @@ class GatewaySessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("No hay", replies[5])
 
         op3 = [m for m in self.conn.sockets[0].sent if m["op"] == 3]
-        self.assertEqual(op3[0]["d"]["activities"][0]["state"], "Mixed Case 🌙")
-        self.assertEqual(op3[1]["d"]["activities"], [])
+        self.assertEqual(op3[0]["d"]["activities"][0]["state"], "Old")
+        self.assertEqual(op3[1]["d"]["activities"][0]["state"], "Mixed Case 🌙")
+        self.assertEqual(op3[2]["d"]["activities"], [])
         self.assertEqual(gateway.state, PresenceState("online", ""))
 
     async def test_reconnect_command_keeps_session_for_resume(self):
@@ -336,6 +345,38 @@ class GatewaySessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.conn.sockets[1].sent[0]["op"], 2)
         self.assertEqual(self.health.snapshot()["sessions"], 2)
         self.assertEqual(self.health.snapshot()["resumes"], 0)
+
+    async def test_presence_reapplied_periodically_and_stops_with_session(self):
+        self.conn.queue(HELLO, READY)
+        gateway = self.make_gateway(PresenceState("dnd", "Always visible"))
+        with patch("gateway.ws_connect", self.conn), patch(
+            "gateway.PRESENCE_REFRESH_SECONDS", 0.02
+        ):
+            task = asyncio.create_task(gateway.run_session())
+            sock = None
+            for _ in range(300):
+                await asyncio.sleep(0.01)
+                if not self.conn.sockets:
+                    continue
+                sock = self.conn.sockets[0]
+                if len([m for m in sock.sent if m["op"] == 3]) >= 3:
+                    break
+            assert sock is not None
+            sock.inbox.put_nowait({"op": 7})
+            await asyncio.wait_for(task, timeout=2)
+
+        self.assertIsNone(gateway.presence_task)
+        op3 = [m for m in sock.sent if m["op"] == 3]
+        self.assertGreaterEqual(len(op3), 3)
+        for message in op3:
+            self.assertEqual(message["d"]["status"], "dnd")
+            self.assertEqual(
+                message["d"]["activities"][0]["state"], "Always visible"
+            )
+        # No refresh continues after the session has ended.
+        count = len(op3)
+        await asyncio.sleep(0.08)
+        self.assertEqual(len([m for m in sock.sent if m["op"] == 3]), count)
 
     async def test_resume_uses_stored_session_and_reapplies_presence(self):
         self.conn.queue(HELLO, READY, {"op": 7})

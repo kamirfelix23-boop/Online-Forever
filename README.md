@@ -12,7 +12,7 @@ A single Discord user account (selfbot) that holds a persistent gateway session,
 ## Features
 
 - **Resilient gateway**: RESUME support (`session_id` + `resume_gateway_url`), sequence tracking, heartbeat ACK monitoring with forced reconnect on stale sockets, jittered exponential backoff, and fatal close-code handling (4004/4010/4011/4012/4013/4014 stop the process so Render reports the failure).
-- **Reliable presence**: all presence updates are serialized through one sender that stays inside Discord's op 3 window; state is re-applied automatically after every RESUME.
+- **Reliable presence**: all presence updates are serialized through one sender that stays inside Discord's op 3 window; state is applied explicitly on READY, re-applied after every RESUME (op 6), and refreshed every 60 seconds so the custom status survives other sessions touching the account's presence.
 - **Owner lock**: set `OWNER_ID` and only that account can control the bot.
 - **Persistent state**: status mode and custom text survive restarts in `data/state.json` (override with `STATE_FILE`).
 - **Honest health checks**: `/healthz` returns `200` only when the gateway is READY and heartbeats are fresh, `503` otherwise. `/status` returns full JSON, `/` a human page.
@@ -89,7 +89,7 @@ Health endpoints are on `http://localhost:8080`.
 python -m unittest discover -s tests
 ```
 
-50 tests cover config validation, command parsing (including the `text`/`estado`/`clear`/`diag`/`reconnect`/`reset` aliases), diagnostics formatting, state persistence, REST retry and DM recovery paths, HTTP health endpoints, identify/resume/re-identify flow, presence updates, heartbeat timeout, owner filtering, malformed gateway frames, and fatal close handling.
+51 tests cover config validation, command parsing (including the `text`/`estado`/`clear`/`diag`/`reconnect`/`reset` aliases), diagnostics formatting, state persistence, REST retry and DM recovery paths, HTTP health endpoints, identify/resume/re-identify flow, presence updates, periodic presence refresh and teardown, heartbeat timeout, owner filtering, malformed gateway frames, and fatal close handling.
 
 ## Project layout
 
