@@ -19,6 +19,7 @@ from commands import (
     STATUS_CHANGE_REPLIES,
     STATUS_LABELS,
     ParsedCommand,
+    diag_reply,
     parse_command,
     status_reply,
     uptime_reply,
@@ -239,6 +240,8 @@ class DiscordGateway:
         self.hb_task: Optional[asyncio.Task[None]] = None
         self.ack_event = asyncio.Event()
         self.presence = PresenceSender()
+        self._requested_reconnect: Optional[str] = None
+        self._fast_reconnect = False
 
     # ------------------------------------------------------------------ helpers
     def clear_session(self) -> None:
@@ -249,6 +252,13 @@ class DiscordGateway:
     def _gateway_url(self) -> str:
         base = (self.resume_url if (self.session_id and self.resume_url) else GATEWAY_URL).rstrip("/")
         return f"{base}/?v={GATEWAY_VERSION}&encoding=json"
+
+    def consume_fast_reconnect(self) -> bool:
+        """True once after an owner-requested reconnect; supervisor skips backoff."""
+        if self._fast_reconnect:
+            self._fast_reconnect = False
+            return True
+        return False
 
     def _identify_payload(self) -> dict[str, Any]:
         return {
@@ -404,6 +414,18 @@ class DiscordGateway:
             elif op == 10:
                 continue
 
+            if self._requested_reconnect is not None:
+                mode = self._requested_reconnect
+                self._requested_reconnect = None
+                self._fast_reconnect = True
+                log.info("Owner requested reconnect (%s); closing socket", mode)
+                try:
+                    # 4000 is resumable; reset() already cleared the session.
+                    await ws.close(code=4000, reason=f"requested {mode}")
+                except Exception as exc:
+                    log.info("Socket close during reconnect: %s", type(exc).__name__)
+                return
+
     async def _on_ready(self, payload: dict[str, Any]) -> None:
         self.session_id = str(payload.get("session_id") or "") or None
         self.resume_url = str(payload.get("resume_gateway_url") or GATEWAY_URL)
@@ -487,6 +509,18 @@ class DiscordGateway:
         if name == "uptime":
             uptime, connected, sessions, resumes = self.health.uptime_info()
             return uptime_reply(uptime, connected, sessions, resumes)
+
+        if name == "diag":
+            return diag_reply(self.health.snapshot())
+
+        if name == "reconnect":
+            self._requested_reconnect = "resume"
+            return "🔄 Reconectando y reanudando la sesión (RESUME)…"
+
+        if name == "reset":
+            self.clear_session()
+            self._requested_reconnect = "identify"
+            return "♻️ Sesión borrada. Reconectando con IDENTIFY (nueva sesión)…"
 
         return "❓ Comando no reconocido. Usa `rezty help`"
 
@@ -583,10 +617,15 @@ async def run_forever(
             break
 
         elapsed = time.monotonic() - started
-        attempt = attempt + 1 if elapsed < 30.0 else 0
-        cap = min(300.0, 5.0 * (2 ** min(attempt, 6)))
-        wait = random.uniform(1.0, cap) if attempt else random.uniform(0.5, 2.0)
-        log.info("Reconnecting in %.1fs (attempt %s)", wait, attempt)
+        if gateway.consume_fast_reconnect():
+            attempt = 0
+            wait = random.uniform(0.2, 0.6)
+            log.info("Reconnecting now (%.2fs) as requested", wait)
+        else:
+            attempt = attempt + 1 if elapsed < 30.0 else 0
+            cap = min(300.0, 5.0 * (2 ** min(attempt, 6)))
+            wait = random.uniform(1.0, cap) if attempt else random.uniform(0.5, 2.0)
+            log.info("Reconnecting in %.1fs (attempt %s)", wait, attempt)
         await _wait_or_stop(stop, wait)
 
     return 0

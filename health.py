@@ -29,6 +29,7 @@ class HealthState:
         self._user_id: Optional[str] = None
         self._connected_since: Optional[float] = None
         self._last_ack: Optional[float] = None  # monotonic clock
+        self._last_ack_wall: Optional[float] = None  # wall clock for diagnostics
         self._heartbeat_interval: float = 41.25
         self._sessions = 0
         self._resumes = 0
@@ -59,6 +60,7 @@ class HealthState:
             if self._connected_since is None:
                 self._connected_since = now
             self._last_ack = time.monotonic()
+            self._last_ack_wall = now
             self._sessions += 1
             self._fatal = None
 
@@ -69,17 +71,20 @@ class HealthState:
             if self._connected_since is None:
                 self._connected_since = now
             self._last_ack = time.monotonic()
+            self._last_ack_wall = now
             self._sessions += 1
             self._resumes += 1
 
     def mark_heartbeat_ack(self) -> None:
         with self._lock:
             self._last_ack = time.monotonic()
+            self._last_ack_wall = time.time()
 
     def mark_disconnected(self) -> None:
         with self._lock:
             self._ready = False
             self._last_ack = None
+            self._last_ack_wall = None
 
     def mark_fatal(self, reason: str) -> None:
         with self._lock:
@@ -117,6 +122,12 @@ class HealthState:
                 "sessions": self._sessions,
                 "resumes": self._resumes,
                 "heartbeat_interval": self._heartbeat_interval,
+                "heartbeat_ack_age_seconds": (
+                    round(max(0.0, now_mono - self._last_ack), 1)
+                    if self._last_ack is not None
+                    else None
+                ),
+                "last_heartbeat_ack_at": _iso(self._last_ack_wall),
                 "last_command_at": _iso(self._last_command_at),
                 "fatal_error": self._fatal,
                 "time": _iso(now_wall),

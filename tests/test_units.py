@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from commands import (  # noqa: E402
     HELP_MSG,
     ParsedCommand,
+    diag_reply,
     format_duration,
     parse_command,
     status_reply,
@@ -112,6 +113,28 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(parse_command("rezty uptime").name, "uptime")
         self.assertEqual(parse_command("rezty banana").name, "unknown")
 
+    def test_new_command_aliases(self):
+        cmd = parse_command("rezty text Hello 🌙  World")
+        self.assertEqual(cmd.name, "set_text")
+        self.assertEqual(cmd.arg, "Hello 🌙  World")
+        self.assertEqual(parse_command("rezty text").name, "set_text")
+        self.assertEqual(parse_command("rezty text").arg, "")
+        self.assertEqual(parse_command("REZY Text Mixed Case").arg, "Mixed Case")
+        self.assertEqual(parse_command("rezty estado").name, "status")
+        self.assertEqual(parse_command("rezty clear").name, "clear_text")
+        self.assertEqual(parse_command("rezty diag").name, "diag")
+        self.assertEqual(parse_command("rezty HEALTH").name, "diag")
+        self.assertEqual(parse_command("rezty reconnect").name, "reconnect")
+        self.assertEqual(parse_command("rezty reset").name, "reset")
+        self.assertEqual(parse_command("rezty status   clear").name, "clear_text")
+        self.assertIsNone(parse_command("hello rezty ping"))
+
+    def test_help_and_errors_mention_commands(self):
+        for word in ("text", "estado", "clear", "diag", "reconnect", "reset"):
+            self.assertIn(word, HELP_MSG)
+        error = validate_status_text("   ")[1]
+        self.assertIn("rezty text", error)
+
 
 class FormatTests(unittest.TestCase):
     def test_duration(self):
@@ -129,6 +152,47 @@ class FormatTests(unittest.TestCase):
         reply = uptime_reply(125, now - timedelta(hours=1), 3, 1, now=now)
         self.assertIn("2m 5s", reply)
         self.assertIn("3", reply)
+
+    def test_diag_reply(self):
+        snap = {
+            "ok": True,
+            "ready": True,
+            "fresh": True,
+            "user_id": "42",
+            "connected": "2026-01-01 12:00:00 UTC",
+            "connected_seconds": 65.0,
+            "uptime_seconds": 3600.0,
+            "sessions": 2,
+            "resumes": 1,
+            "heartbeat_interval": 41.25,
+            "heartbeat_ack_age_seconds": 3.2,
+            "status": "invisible",
+            "text": "Hi there",
+            "last_command_at": "2026-01-01 12:01:00 UTC",
+            "fatal_error": None,
+        }
+        reply = diag_reply(snap)
+        self.assertIn("CONECTADO", reply)
+        self.assertIn("INVISIBLE", reply)
+        self.assertIn("42", reply)
+        self.assertIn("1h", reply)
+        self.assertIn("1m 5s", reply)
+        self.assertIn("41.25s", reply)
+        self.assertIn("3.2s", reply)
+        self.assertIn("Hi there", reply)
+        self.assertIn("Sesiones: 2 · Resumes: 1", reply)
+
+        no_text = dict(snap, text="", heartbeat_ack_age_seconds=None)
+        self.assertIn("(sin texto)", diag_reply(no_text))
+        self.assertIn("sin ACK", diag_reply(no_text))
+
+        fatal = dict(snap, ok=False, ready=False, fresh=False, fatal_error="invalid token")
+        self.assertIn("FATAL", diag_reply(fatal))
+        self.assertIn("invalid token", diag_reply(fatal))
+
+        reconnecting = dict(snap, ok=False, ready=True, fresh=False, connected=None)
+        self.assertIn("LISTO", diag_reply(reconnecting))
+        self.assertIn("reconectando", diag_reply(reconnecting))
 
 
 class StateTests(unittest.TestCase):

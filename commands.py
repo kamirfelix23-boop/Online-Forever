@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from config import MAX_STATUS_TEXT_LENGTH
 
@@ -44,13 +44,17 @@ HELP_MSG = (
     "• `rezty idle` → Ausente\n"
     "• `rezty dnd` → No molestar\n"
     "• `rezty offline` → Invisible\n"
-    "• `rezty status: texto` → Cambiar texto personalizado (máx. 128)\n"
-    "• `rezty status clear` → Quitar el texto personalizado\n"
-    "• `rezty status` → Ver estado actual\n\n"
+    "• `rezty status: texto` (o `rezty text texto`) → Cambiar texto personalizado (máx. 128)\n"
+    "• `rezty status clear` (o `rezty clear`) → Quitar el texto personalizado\n"
+    "• `rezty status` (o `rezty estado`) → Ver estado actual\n\n"
     "**Información**\n"
     "• `rezty ping` → Latencia de la API de Discord\n"
     "• `rezty uptime` → Tiempo encendido y sesiones\n"
-    "• `rezty help` → Esta ayuda"
+    "• `rezty diag` (o `rezty health`) → Diagnóstico completo\n"
+    "• `rezty help` → Esta ayuda\n\n"
+    "**Control de conexión**\n"
+    "• `rezty reconnect` → Reconectar y reanudar la sesión (RESUME)\n"
+    "• `rezty reset` → Descartar la sesión y reconectar desde cero (IDENTIFY)"
 )
 
 
@@ -77,20 +81,24 @@ def parse_command(content: str) -> Optional[ParsedCommand]:
     if not rest:
         return None
 
-    lowered = rest.lower()
-
-    if lowered.startswith("status:"):
+    if rest.lower().startswith("status:"):
         arg = rest[len("status:"):].strip()
         return ParsedCommand("set_text", arg)
 
-    if lowered == "status clear":
-        return ParsedCommand("clear_text")
+    parts = rest.split(None, 1)
+    first_token = parts[0].lower()
+    remainder = parts[1].strip() if len(parts) > 1 else ""
+    lowered = f"{first_token} {remainder.lower()}" if remainder else first_token
 
-    first_token = lowered.split(None, 1)[0]
+    if first_token == "text":
+        return ParsedCommand("set_text", remainder)
+
+    if lowered in ("status clear", "clear"):
+        return ParsedCommand("clear_text")
 
     if first_token in STATUS_WORDS:
         return ParsedCommand("set_status", STATUS_WORDS[first_token])
-    if lowered == "status":
+    if lowered in ("status", "estado"):
         return ParsedCommand("status")
     if lowered == "help":
         return ParsedCommand("help")
@@ -98,17 +106,24 @@ def parse_command(content: str) -> Optional[ParsedCommand]:
         return ParsedCommand("ping")
     if lowered == "uptime":
         return ParsedCommand("uptime")
+    if lowered in ("diag", "health"):
+        return ParsedCommand("diag")
+    if lowered == "reconnect":
+        return ParsedCommand("reconnect")
+    if lowered == "reset":
+        return ParsedCommand("reset")
 
     return ParsedCommand("unknown")
 
 
 def validate_status_text(text: str) -> tuple[Optional[str], Optional[str]]:
     """Return (clean_text, error_reply). Keeps case and emoji, strips newlines."""
+    hint = "❌ Escribe: `rezty status: nuevo texto` o `rezty text nuevo texto`"
     if not text:
-        return None, "❌ Escribe: `rezty status: nuevo texto`"
+        return None, hint
     cleaned = " ".join(text.split())
     if not cleaned:
-        return None, "❌ Escribe: `rezty status: nuevo texto`"
+        return None, hint
     if len(cleaned) > MAX_STATUS_TEXT_LENGTH:
         return None, (
             f"❌ El texto es demasiado largo ({len(cleaned)}/{MAX_STATUS_TEXT_LENGTH} caracteres)."
@@ -156,3 +171,59 @@ def format_duration(seconds: float) -> str:
     if secs or not parts:
         parts.append(f"{secs}s")
     return " ".join(parts)
+
+
+def diag_reply(snapshot: dict[str, Any]) -> str:
+    """Render a HealthState.snapshot() dict as a compact DM diagnostics card."""
+    fatal = snapshot.get("fatal_error")
+    if fatal:
+        gateway_word = "FATAL"
+    elif snapshot.get("ok"):
+        gateway_word = "CONECTADO"
+    elif snapshot.get("ready"):
+        gateway_word = "LISTO (heartbeat viejo)"
+    else:
+        gateway_word = "RECONECTANDO"
+
+    status = str(snapshot.get("status") or "online")
+    label = STATUS_LABELS.get(status, status.upper())
+    shown_text = snapshot.get("text") or "(sin texto)"
+
+    lines = [
+        "🩺 **Diagnóstico de Online Forever**",
+        (
+            f"• Gateway: **{gateway_word}** "
+            f"(ready={bool(snapshot.get('ready'))} · fresh={bool(snapshot.get('fresh'))})"
+        ),
+    ]
+    user_id = snapshot.get("user_id")
+    if user_id:
+        lines.append(f"• Usuario: `{user_id}`")
+    lines.append(
+        f"• Uptime: {format_duration(float(snapshot.get('uptime_seconds') or 0.0))}"
+    )
+    connected = snapshot.get("connected")
+    if connected:
+        connected_for = float(snapshot.get("connected_seconds") or 0.0)
+        lines.append(f"• Conectado desde: {connected} ({format_duration(connected_for)})")
+    else:
+        lines.append("• Gateway: reconectando…")
+    lines.append(
+        f"• Sesiones: {snapshot.get('sessions', 0)} · Resumes: {snapshot.get('resumes', 0)}"
+    )
+    interval = snapshot.get("heartbeat_interval")
+    ack_age = snapshot.get("heartbeat_ack_age_seconds")
+    if interval is not None:
+        hb = f"• Heartbeat: cada {float(interval):.2f}s"
+    else:
+        hb = "• Heartbeat: —"
+    if ack_age is not None:
+        hb += f" · último ACK hace {float(ack_age):.1f}s"
+    else:
+        hb += " · sin ACK"
+    lines.append(hb)
+    lines.append(f"• Estado: **{label}** · Texto: {shown_text}")
+    lines.append(f"• Último comando: {snapshot.get('last_command_at') or '—'}")
+    if fatal:
+        lines.append(f"• ⚠️ Fatal: {fatal}")
+    return "\n".join(lines)

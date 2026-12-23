@@ -237,6 +237,78 @@ class GatewaySessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(op3[1]["d"]["activities"], [])
         self.assertEqual(gateway.state, PresenceState("invisible", ""))
 
+    async def test_text_estado_diag_flow(self):
+        self.conn.queue(
+            HELLO,
+            READY,
+            message("1", "rezty text  Mixed   Case  🌙 "),
+            message("1", "rezty estado"),
+            message("1", "rezty health"),
+            message("1", "rezty text"),
+            message("1", "rezty clear"),
+            message("1", "rezty clear"),
+            {"op": 7},
+        )
+        gateway = self.make_gateway(PresenceState("online", "Old"))
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        replies = [content for _, content in self.rest.dms]
+        self.assertIn("Mixed Case 🌙", replies[0])
+        self.assertIn("Mixed Case 🌙", replies[1])
+        self.assertIn("Diagnóstico", replies[2])
+        self.assertIn("CONECTADO", replies[2])
+        self.assertIn("ONLINE", replies[2])
+        self.assertIn("rezty text", replies[3])
+        self.assertIn("eliminado", replies[4])
+        self.assertIn("No hay", replies[5])
+
+        op3 = [m for m in self.conn.sockets[0].sent if m["op"] == 3]
+        self.assertEqual(op3[0]["d"]["activities"][0]["state"], "Mixed Case 🌙")
+        self.assertEqual(op3[1]["d"]["activities"], [])
+        self.assertEqual(gateway.state, PresenceState("online", ""))
+
+    async def test_reconnect_command_keeps_session_for_resume(self):
+        self.conn.queue(HELLO, READY, message("1", "rezty reconnect"))
+        gateway = self.make_gateway(PresenceState("online", "Hi"))
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        self.assertEqual(self.conn.sockets[0].closed_with[0], 4000)
+        self.assertEqual(gateway.session_id, "sess-1")
+        self.assertEqual(gateway.resume_url, "wss://resume.example")
+        self.assertTrue(gateway.consume_fast_reconnect())
+        self.assertFalse(gateway.consume_fast_reconnect())
+        self.assertIn("RESUME", self.rest.dms[0][1])
+
+        self.conn.queue(HELLO, {"op": 0, "s": 3, "t": "RESUMED", "d": {}}, {"op": 7})
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+        self.assertEqual(self.conn.urls[1], "wss://resume.example/?v=10&encoding=json")
+        self.assertEqual(self.conn.sockets[1].sent[0]["op"], 6)
+        self.assertEqual(self.health.snapshot()["resumes"], 1)
+
+    async def test_reset_command_clears_session_and_identifies(self):
+        self.conn.queue(HELLO, READY, message("1", "rezty reset"))
+        gateway = self.make_gateway(PresenceState("online", "Hi"))
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        self.assertEqual(self.conn.sockets[0].closed_with[0], 4000)
+        self.assertIsNone(gateway.session_id)
+        self.assertIsNone(gateway.resume_url)
+        self.assertIsNone(gateway.seq)
+        self.assertTrue(gateway.consume_fast_reconnect())
+        self.assertIn("IDENTIFY", self.rest.dms[0][1])
+
+        self.conn.queue(HELLO, READY, {"op": 7})
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+        self.assertIn("gateway.discord.gg/?v=10", self.conn.urls[1])
+        self.assertEqual(self.conn.sockets[1].sent[0]["op"], 2)
+        self.assertEqual(self.health.snapshot()["sessions"], 2)
+        self.assertEqual(self.health.snapshot()["resumes"], 0)
+
     async def test_resume_uses_stored_session_and_reapplies_presence(self):
         self.conn.queue(HELLO, READY, {"op": 7})
         gateway = self.make_gateway(PresenceState("idle", "Back soon"))

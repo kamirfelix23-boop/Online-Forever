@@ -16,7 +16,7 @@ A single Discord user account (selfbot) that holds a persistent gateway session,
 - **Owner lock**: set `OWNER_ID` and only that account can control the bot.
 - **Persistent state**: status mode and custom text survive restarts in `data/state.json` (override with `STATE_FILE`).
 - **Honest health checks**: `/healthz` returns `200` only when the gateway is READY and heartbeats are fresh, `503` otherwise. `/status` returns full JSON, `/` a human page.
-- **Better commands**: case/emoji-preserving custom status text, 128-char validation, `status`, `remove text`, `ping`, `uptime`, `help`, and both original prefixes (`rezty ` / `rezy `).
+- **Better commands**: case/emoji-preserving custom status text, 128-char validation, aliases (`text`, `estado`, `clear`), diagnostics (`diag`/`health`), manual reconnect (`reconnect` RESUME / `reset` fresh IDENTIFY), `ping`, `uptime`, `help`, and both original prefixes (`rezty ` / `rezy `).
 - **No hidden crashes**: invalid tokens exit with code `1`; corrupt state files fall back to env defaults; REST calls retry once on 404/429.
 
 ## Environment variables
@@ -37,20 +37,23 @@ Prefix `rezty ` or `rezy `. Keywords are case-insensitive; custom status text ke
 | Command | Action |
 |---|---|
 | `rezty on` / `rezty online` | Online |
-| `rezty idle` | Idle |
+| `rezty idle` / `rezty ausente` | Idle |
 | `rezty dnd` | Do Not Disturb |
-| `rezty offline` | Invisible |
-| `rezty status: some text` | Set custom status text (max 128) |
-| `rezty status clear` | Remove custom status text |
-| `rezty status` | Show current mode and text |
+| `rezty offline` / `rezty invisible` | Invisible |
+| `rezty status: some text` / `rezty text some text` | Set custom status text (max 128) |
+| `rezty status clear` / `rezty clear` | Remove custom status text |
+| `rezty status` / `rezty estado` | Show current mode and text |
 | `rezty ping` | Measure Discord API latency |
 | `rezty uptime` | Process uptime, connection time, session/resume counts |
+| `rezty diag` / `rezty health` | Full diagnostics: gateway state, ACK age, sessions, presence |
+| `rezty reconnect` | Close the socket and reconnect, resuming the session (RESUME) |
+| `rezty reset` | Drop the saved session and reconnect with a fresh IDENTIFY |
 | `rezty help` | Full command list |
 
 ## HTTP endpoints
 
 - `GET /healthz` — `200` JSON when online and heartbeats fresh, `503` otherwise. Point cron-job.org here.
-- `GET /status` — always `200`, full JSON snapshot (ready, fresh, user_id, status, text, uptime, sessions, resumes, fatal_error).
+- `GET /status` — always `200`, full JSON snapshot (ready, fresh, user_id, status, text, uptime, sessions, resumes, heartbeat_interval, heartbeat_ack_age_seconds, last_heartbeat_ack_at, last_command_at, fatal_error).
 - `GET /` — plain text human summary.
 
 ## Deploy on Render
@@ -86,7 +89,7 @@ Health endpoints are on `http://localhost:8080`.
 python -m unittest discover -s tests
 ```
 
-32 tests cover config validation, command parsing, state persistence, HTTP health endpoints, identify/resume/re-identify flow, presence updates, heartbeat timeout, owner filtering, and fatal close handling.
+38 tests cover config validation, command parsing (including the `text`/`estado`/`clear`/`diag`/`reconnect`/`reset` aliases), diagnostics formatting, state persistence, HTTP health endpoints, identify/resume/re-identify flow, presence updates, heartbeat timeout, owner filtering, and fatal close handling.
 
 ## Project layout
 
