@@ -380,15 +380,24 @@ class DiscordGateway:
     async def _receive_loop(self, ws: Any) -> None:
         while True:
             raw = await ws.recv()
-            data = json.loads(raw)
+            try:
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError("gateway frame is not an object")
+            except (ValueError, TypeError) as exc:
+                # A corrupt frame must not tear down a healthy session.
+                log.warning("Ignoring malformed gateway frame: %s", exc)
+                continue
             op = data.get("op")
             seq = data.get("s")
-            if seq is not None:
-                self.seq = int(seq)
+            if isinstance(seq, int):
+                self.seq = seq
 
             if op == 0:
                 event = data.get("t")
-                payload = data.get("d") or {}
+                payload = data.get("d")
+                if not isinstance(payload, dict):
+                    payload = {}
                 if event == "READY":
                     await self._on_ready(payload)
                 elif event == "RESUMED":

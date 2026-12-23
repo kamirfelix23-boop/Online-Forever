@@ -37,6 +37,11 @@ READY = {
 }
 
 
+class RawFrame:
+    def __init__(self, text: str):
+        self.text = text
+
+
 def message(author_id: str, content: str, guild_id=None):
     return {
         "op": 0,
@@ -59,6 +64,10 @@ class FakeWS:
         item = await self.inbox.get()
         if isinstance(item, Exception):
             raise item
+        if isinstance(item, RawFrame):
+            return item.text
+        if isinstance(item, str):
+            return item
         return json.dumps(item)
 
     async def send(self, raw: str) -> None:
@@ -287,6 +296,25 @@ class GatewaySessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.conn.urls[1], "wss://resume.example/?v=10&encoding=json")
         self.assertEqual(self.conn.sockets[1].sent[0]["op"], 6)
         self.assertEqual(self.health.snapshot()["resumes"], 1)
+
+    async def test_malformed_frames_do_not_kill_session(self):
+        self.conn.queue(
+            HELLO,
+            READY,
+            RawFrame("{not json"),
+            RawFrame("[1,2,3]"),
+            {"op": 0, "s": "bad-seq", "t": "MESSAGE_CREATE", "d": "oops"},
+            message("1", "rezty ping"),
+            {"op": 7},
+        )
+        gateway = self.make_gateway(PresenceState("online", "Hi"))
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        self.assertEqual(len(self.rest.dms), 1)
+        self.assertIn("Pong", self.rest.dms[0][1])
+        self.assertFalse(hasattr(self.conn.sockets[0], "closed_with"))
+        self.assertEqual(self.health.snapshot()["sessions"], 1)
 
     async def test_reset_command_clears_session_and_identifies(self):
         self.conn.queue(HELLO, READY, message("1", "rezty reset"))
