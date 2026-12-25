@@ -89,7 +89,7 @@ Health endpoints are on `http://localhost:8080`.
 python -m unittest discover -s tests
 ```
 
-51 tests cover config validation, command parsing (including the `text`/`estado`/`clear`/`diag`/`reconnect`/`reset` aliases), diagnostics formatting, state persistence, REST retry and DM recovery paths, HTTP health endpoints, identify/resume/re-identify flow, presence updates, periodic presence refresh and teardown, heartbeat timeout, owner filtering, malformed gateway frames, and fatal close handling.
+62 tests cover config validation, command parsing (including the `text`/`estado`/`clear`/`diag`/`reconnect`/`reset` aliases), diagnostics formatting, state persistence, REST retry and DM recovery paths, HTTP health endpoints, identify/resume/re-identify flow, presence updates, periodic presence refresh and teardown, never-expiring custom status persistence via settings-proto (protobuf merge preserving unrelated sections and fields), heartbeat timeout, owner filtering, malformed gateway frames, and fatal close handling.
 
 ## Project layout
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import math
@@ -80,6 +81,7 @@ def build_presence_payload(status: str, text: str) -> dict[str, Any]:
                 "name": "Custom Status",
                 "type": 4,
                 "state": text,
+                "emoji": None,
                 "id": "custom",
             }
         )
@@ -92,6 +94,243 @@ def build_presence_payload(status: str, text: str) -> dict[str, Any]:
             "afk": False,
         },
     }
+
+
+# Proto settings are edited as whole sections; unknown fields and other
+# sections must survive a PATCH so the client does not reset user settings.
+PROTO_SETTINGS_TYPE = 1
+PROTO_SETTINGS_PATH = f"/users/@me/settings-proto/{PROTO_SETTINGS_TYPE}"
+_FIELD_VERSIONS = 1
+_FIELD_STATUS_SECTION = 11
+_FIELD_STATUS_VALUE = 1
+_FIELD_CUSTOM_STATUS = 2
+_FIELD_CUSTOM_TEXT = 1
+_FIELD_CUSTOM_EMOJI_ID = 2
+_FIELD_CUSTOM_EMOJI_NAME = 3
+_FIELD_CUSTOM_EXPIRES_AT = 4
+_FIELD_DATA_VERSION = 3
+
+
+def _encode_varint(value: int) -> bytes:
+    if value < 0 or value > 0xFFFFFFFFFFFFFFFF:
+        raise ValueError("varint out of range")
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _decode_varint(data: bytes, pos: int = 0) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    for _ in range(10):
+        if pos >= len(data):
+            raise ValueError("truncated varint")
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            if result > 0xFFFFFFFFFFFFFFFF:
+                raise ValueError("varint overflow")
+            return result, pos
+        shift += 7
+    raise ValueError("varint too long")
+
+
+def _parse_proto_fields(data: bytes) -> list[tuple[int, int, Any]]:
+    """Parse protobuf wire fields: varint values are ints, others raw bytes."""
+    fields: list[tuple[int, int, Any]] = []
+    pos = 0
+    while pos < len(data):
+        key, pos = _decode_varint(data, pos)
+        number = key >> 3
+        wire = key & 0x07
+        if number <= 0:
+            raise ValueError("invalid field number")
+        if wire == 0:
+            value, pos = _decode_varint(data, pos)
+        elif wire == 1:
+            if pos + 8 > len(data):
+                raise ValueError("truncated fixed64")
+            value = data[pos : pos + 8]
+            pos += 8
+        elif wire == 2:
+            length, pos = _decode_varint(data, pos)
+            if length > len(data) - pos:
+                raise ValueError("truncated length-delimited field")
+            value = data[pos : pos + length]
+            pos += length
+        elif wire == 5:
+            if pos + 4 > len(data):
+                raise ValueError("truncated fixed32")
+            value = data[pos : pos + 4]
+            pos += 4
+        else:
+            raise ValueError(f"unsupported wire type {wire}")
+        fields.append((number, wire, value))
+    return fields
+
+
+def _encode_proto_field(number: int, wire: int, value: Any) -> bytes:
+    tag = _encode_varint((number << 3) | wire)
+    if wire == 0:
+        return tag + _encode_varint(int(value))
+    if wire == 1:
+        if len(value) != 8:
+            raise ValueError("fixed64 requires 8 bytes")
+        return tag + value
+    if wire == 2:
+        return tag + _encode_varint(len(value)) + value
+    if wire == 5:
+        if len(value) != 4:
+            raise ValueError("fixed32 requires 4 bytes")
+        return tag + value
+    raise ValueError(f"unsupported wire type {wire}")
+
+
+def _find_proto_field(fields: list[tuple[int, int, Any]], number: int):
+    for field in reversed(fields):
+        if field[0] == number:
+            return field
+    return None
+
+
+def _len_field(fields: list[tuple[int, int, Any]], number: int) -> Optional[bytes]:
+    field = _find_proto_field(fields, number)
+    if field is None or field[1] != 2:
+        return None
+    return field[2]
+
+
+def _merge_proto_fields(
+    data: bytes, updates: dict[int, Optional[tuple[int, Any]]]
+) -> bytes:
+    """Replace selected fields in place, keep every other field, append new."""
+    out: list[bytes] = []
+    seen: set[int] = set()
+    for number, wire, value in _parse_proto_fields(data):
+        update = updates.get(number)
+        if update is not None and number in seen:
+            continue
+        if number in updates:
+            seen.add(number)
+            if update is not None:
+                out.append(_encode_proto_field(number, update[0], update[1]))
+            continue
+        out.append(_encode_proto_field(number, wire, value))
+    for number, update in updates.items():
+        if number not in seen and update is not None:
+            out.append(_encode_proto_field(number, update[0], update[1]))
+    return b"".join(out)
+
+
+def _encode_string_value(text: str) -> bytes:
+    if not text:
+        return b""
+    return _encode_proto_field(1, 2, text.encode("utf-8"))
+
+
+def _decode_string_value(payload: bytes) -> str:
+    fields = _parse_proto_fields(payload)
+    field = _find_proto_field(fields, 1)
+    if field is None:
+        return ""
+    if field[1] != 2:
+        raise ValueError("StringValue value is not length-delimited")
+    return field[2].decode("utf-8", errors="replace")
+
+
+def _merge_custom_status(existing: Optional[bytes], text: str) -> Optional[bytes]:
+    if not text:
+        return None
+    updates: dict[int, Optional[tuple[int, Any]]] = {
+        _FIELD_CUSTOM_TEXT: (2, text.encode("utf-8")),
+        # The selfbot sets text only: no emoji and no expiry.
+        _FIELD_CUSTOM_EMOJI_ID: None,
+        _FIELD_CUSTOM_EMOJI_NAME: None,
+        _FIELD_CUSTOM_EXPIRES_AT: None,  # never-expiring custom status
+    }
+    return _merge_proto_fields(existing or b"", updates)
+
+
+def _merge_status_section(existing: Optional[bytes], status: str, text: str) -> bytes:
+    fields = _parse_proto_fields(existing or b"")
+    existing_custom = _len_field(fields, _FIELD_CUSTOM_STATUS)
+    custom = _merge_custom_status(existing_custom, text)
+    updates: dict[int, Optional[tuple[int, Any]]] = {
+        _FIELD_STATUS_VALUE: (2, _encode_string_value(status)),
+        _FIELD_CUSTOM_STATUS: (2, custom) if custom is not None else None,
+    }
+    return _merge_proto_fields(existing or b"", updates)
+
+
+def merge_settings_payload(existing: bytes, status: str, text: str) -> bytes:
+    """Return PreloadedUserSettings bytes with status section merged in."""
+    top = _parse_proto_fields(existing)
+    status_payload = _len_field(top, _FIELD_STATUS_SECTION)
+    merged_status = _merge_status_section(status_payload, status, text)
+    return _merge_proto_fields(
+        existing, {_FIELD_STATUS_SECTION: (2, merged_status)}
+    )
+
+
+def decode_settings_data_version(existing: bytes) -> Optional[int]:
+    """Read Versions.data_version from PreloadedUserSettings bytes."""
+    try:
+        top = _parse_proto_fields(existing)
+        versions_payload = _len_field(top, _FIELD_VERSIONS)
+        if versions_payload is None:
+            return None
+        versions = _parse_proto_fields(versions_payload)
+        field = _find_proto_field(versions, _FIELD_DATA_VERSION)
+        if field is None or field[1] != 0:
+            return None
+        return int(field[2])
+    except (ValueError, TypeError):
+        return None
+
+
+def settings_match_status(existing: bytes, status: str, text: str) -> bool:
+    """True when the stored custom status equals the desired one, no expiry."""
+    try:
+        top = _parse_proto_fields(existing)
+        status_payload = _len_field(top, _FIELD_STATUS_SECTION)
+        if status_payload is None:
+            return False
+        fields = _parse_proto_fields(status_payload)
+        status_field = _find_proto_field(fields, _FIELD_STATUS_VALUE)
+        current_status = ""
+        if status_field is not None:
+            if status_field[1] != 2:
+                return False
+            current_status = _decode_string_value(status_field[2])
+        if current_status != status:
+            return False
+        custom_payload = _len_field(fields, _FIELD_CUSTOM_STATUS)
+        if not text:
+            return custom_payload is None
+        if custom_payload is None:
+            return False
+        custom_fields = _parse_proto_fields(custom_payload)
+        text_field = _find_proto_field(custom_fields, _FIELD_CUSTOM_TEXT)
+        current_text = ""
+        if text_field is not None:
+            if text_field[1] != 2:
+                return False
+            current_text = text_field[2].decode("utf-8", errors="replace")
+        has_expiry = _find_proto_field(custom_fields, _FIELD_CUSTOM_EXPIRES_AT) is not None
+        has_emoji = (
+            _find_proto_field(custom_fields, _FIELD_CUSTOM_EMOJI_ID) is not None
+            or _find_proto_field(custom_fields, _FIELD_CUSTOM_EMOJI_NAME) is not None
+        )
+        return current_text == text and not has_expiry and not has_emoji
+    except (ValueError, TypeError):
+        return False
 
 
 class DiscordREST:
@@ -180,6 +419,41 @@ class DiscordREST:
             return None, True
         log.warning("Token check returned HTTP %s; continuing", resp.status_code)
         return None, False
+
+    def get_proto_settings(self) -> Optional[dict[str, Any]]:
+        resp = self._request("GET", PROTO_SETTINGS_PATH)
+        if resp is None:
+            return None
+        if resp.status_code != 200:
+            log.warning("Settings fetch returned HTTP %s", resp.status_code)
+            return None
+        try:
+            body = resp.json()
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(body, dict) or not isinstance(body.get("settings"), str):
+            return None
+        return body
+
+    def edit_proto_settings(
+        self, settings: str, required_data_version: Optional[int] = None
+    ) -> Optional[dict[str, Any]]:
+        payload: dict[str, Any] = {"settings": settings}
+        if required_data_version is not None:
+            payload["required_data_version"] = int(required_data_version)
+        resp = self._request("PATCH", PROTO_SETTINGS_PATH, payload)
+        if resp is None:
+            return None
+        if resp.status_code not in (200, 201, 204):
+            log.warning("Settings edit returned HTTP %s", resp.status_code)
+            return None
+        if resp.status_code == 204:
+            return {}
+        try:
+            body = resp.json()
+        except (ValueError, TypeError):
+            return {}
+        return body if isinstance(body, dict) else {}
 
     def ping_ms(self) -> Optional[float]:
         started = time.monotonic()
@@ -339,6 +613,32 @@ class DiscordGateway:
             },
         }
 
+    def _sync_status_settings(self) -> None:
+        """Persist the desired presence in settings-proto (never-expiring status)."""
+        status = self.state.status
+        text = self.state.text
+        body = self.rest.get_proto_settings()
+        if body is None:
+            return
+        try:
+            existing = base64.b64decode(body["settings"], validate=True)
+        except (KeyError, TypeError, ValueError):
+            log.warning("settings-proto payload was not valid base64; skipping sync")
+            return
+        if settings_match_status(existing, status, text):
+            return
+        merged = merge_settings_payload(existing, status, text)
+        version = decode_settings_data_version(existing)
+        encoded = base64.b64encode(merged).decode("ascii")
+        self.rest.edit_proto_settings(encoded, version)
+
+    async def _sync_status_settings_async(self) -> None:
+        try:
+            await asyncio.to_thread(self._sync_status_settings)
+        except Exception as exc:
+            # A settings failure must never take the gateway session down.
+            log.warning("Custom status settings sync failed: %s: %s", type(exc).__name__, exc)
+
     async def _apply_presence(self) -> None:
         self.health.set_presence(self.state.status, self.state.text)
         ws = self.ws
@@ -350,6 +650,7 @@ class DiscordGateway:
             log.info("Socket closed while sending presence; will re-apply after resume")
         except Exception as exc:
             log.warning("Presence update failed: %s: %s", type(exc).__name__, exc)
+        await self._sync_status_settings_async()
 
     def _persist(self) -> None:
         save_state(self.cfg.state_file, self.state)
@@ -404,6 +705,7 @@ class DiscordGateway:
                     return
                 self.health.set_presence(self.state.status, self.state.text)
                 await self.presence.send(ws, self.state)
+                await self._sync_status_settings_async()
         except asyncio.CancelledError:
             raise
         except ConnectionClosed:

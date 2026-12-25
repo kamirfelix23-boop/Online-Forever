@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -17,9 +18,17 @@ from websockets.exceptions import ConnectionClosed  # noqa: E402
 from config import load_config  # noqa: E402
 from gateway import (  # noqa: E402
     DiscordGateway,
+    _decode_string_value,
+    _encode_proto_field,
+    _encode_string_value,
+    _find_proto_field,
+    _len_field,
+    _parse_proto_fields,
     build_presence_payload,
     close_code,
+    decode_settings_data_version,
     run_forever,
+    settings_match_status,
 )
 from health import HealthState  # noqa: E402
 from state import PresenceState, load_state  # noqa: E402
@@ -106,12 +115,31 @@ class FakeREST:
         self.user_id = user_id
         self.fatal = fatal
         self.dms: list[tuple[str, str]] = []
+        self.proto_settings: bytes | None = None
+        self.proto_gets = 0
+        self.proto_edits: list[tuple[str, int | None]] = []
+        self.proto_error: BaseException | None = None
 
     def verify_token(self):
         return self.user_id, self.fatal
 
     def ping_ms(self):
         return 12.3
+
+    def get_proto_settings(self):
+        self.proto_gets += 1
+        if self.proto_error is not None:
+            raise self.proto_error
+        if self.proto_settings is None:
+            return None
+        return {"settings": base64.b64encode(self.proto_settings).decode("ascii")}
+
+    def edit_proto_settings(self, settings, required_data_version=None):
+        if self.proto_error is not None:
+            raise self.proto_error
+        self.proto_edits.append((settings, required_data_version))
+        self.proto_settings = base64.b64decode(settings)
+        return {"settings": settings}
 
     def send_dm(self, user_id, content):
         self.dms.append((user_id, content))
@@ -121,6 +149,27 @@ class FakeREST:
         return None
 
 
+def make_settings(status="online", text=None, data_version=42, expiry=False):
+    """Build PreloadedUserSettings bytes with versions + status + unknown data."""
+    versions = _encode_proto_field(2, 0, 7) + _encode_proto_field(
+        3, 0, data_version
+    )
+    status_fields = b""
+    if status is not None:
+        status_fields += _encode_proto_field(1, 2, _encode_string_value(status))
+    if text is not None:
+        custom = _encode_proto_field(1, 2, text.encode("utf-8"))
+        if expiry:
+            custom += _encode_proto_field(4, 1, (1234567890).to_bytes(8, "little"))
+        status_fields += _encode_proto_field(2, 2, custom)
+    unknown_section = _encode_proto_field(7, 2, b"unknown-section")
+    return (
+        _encode_proto_field(1, 2, versions)
+        + unknown_section
+        + _encode_proto_field(11, 2, status_fields)
+    )
+
+
 class PresencePayloadTests(unittest.TestCase):
     def test_payload_shapes(self):
         with_text = build_presence_payload("dnd", "Busy")
@@ -128,6 +177,8 @@ class PresencePayloadTests(unittest.TestCase):
         self.assertEqual(with_text["d"]["status"], "dnd")
         self.assertIsNone(with_text["d"]["since"])
         self.assertEqual(with_text["d"]["activities"][0]["state"], "Busy")
+        self.assertIn("emoji", with_text["d"]["activities"][0])
+        self.assertIsNone(with_text["d"]["activities"][0]["emoji"])
 
         empty = build_presence_payload("invisible", "")
         self.assertEqual(empty["d"]["activities"], [])
@@ -422,6 +473,129 @@ class GatewaySessionTests(unittest.IsolatedAsyncioTestCase):
             await gateway.run_session()
         self.assertIn("gateway.discord.gg/?v=10", self.conn.urls[2])
         self.assertEqual(self.conn.sockets[2].sent[0]["op"], 2)
+
+    async def test_ready_syncs_custom_status_to_settings_proto(self):
+        self.rest.proto_settings = make_settings("idle", "Old", data_version=42)
+        self.conn.queue(HELLO, READY, {"op": 7})
+        gateway = self.make_gateway(PresenceState("dnd", "Always visible 🌙"))
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        self.assertEqual(self.rest.proto_gets, 1)
+        self.assertEqual(len(self.rest.proto_edits), 1)
+        encoded, version = self.rest.proto_edits[0]
+        self.assertEqual(version, 42)
+        sent = base64.b64decode(encoded)
+        self.assertEqual(decode_settings_data_version(sent), 42)
+        self.assertTrue(settings_match_status(sent, "dnd", "Always visible 🌙"))
+
+        top = _parse_proto_fields(sent)
+        # Versions and unrelated top-level sections survive the merge untouched.
+        original = _parse_proto_fields(
+            make_settings("idle", "Old", data_version=42)
+        )
+        self.assertEqual(_len_field(top, 1), _len_field(original, 1))
+        self.assertEqual(_len_field(top, 7), b"unknown-section")
+        status_fields = _parse_proto_fields(_len_field(top, 11))
+        self.assertEqual(
+            _decode_string_value(_find_proto_field(status_fields, 1)[2]), "dnd"
+        )
+        custom = _parse_proto_fields(_len_field(status_fields, 2))
+        self.assertEqual(_find_proto_field(custom, 1)[2], "Always visible 🌙".encode())
+        self.assertIsNone(_find_proto_field(custom, 4))  # never expires
+
+    async def test_settings_sync_skips_patch_when_status_already_matches(self):
+        self.rest.proto_settings = make_settings("online", "Hi", data_version=5)
+        self.conn.queue(HELLO, READY, {"op": 7})
+        gateway = self.make_gateway(PresenceState("online", "Hi"))
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        self.assertEqual(self.rest.proto_gets, 1)
+        self.assertEqual(self.rest.proto_edits, [])
+
+    async def test_settings_sync_removes_expiry_from_existing_custom_status(self):
+        self.rest.proto_settings = make_settings(
+            "online", "Hi", data_version=8, expiry=True
+        )
+        self.conn.queue(HELLO, READY, {"op": 7})
+        gateway = self.make_gateway(PresenceState("online", "Hi"))
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        self.assertEqual(len(self.rest.proto_edits), 1)
+        encoded, version = self.rest.proto_edits[0]
+        self.assertEqual(version, 8)
+        sent = base64.b64decode(encoded)
+        top = _parse_proto_fields(sent)
+        status_fields = _parse_proto_fields(_len_field(top, 11))
+        custom = _parse_proto_fields(_len_field(status_fields, 2))
+        self.assertIsNone(_find_proto_field(custom, 4))
+        self.assertTrue(settings_match_status(sent, "online", "Hi"))
+
+    async def test_settings_sync_failure_does_not_break_presence_or_commands(self):
+        self.rest.proto_error = RuntimeError("settings unavailable")
+        self.conn.queue(HELLO, READY, message("1", "rezty ping"), {"op": 7})
+        gateway = self.make_gateway(PresenceState("dnd", "Still here"))
+        with patch("gateway.ws_connect", self.conn):
+            await gateway.run_session()
+
+        sock = self.conn.sockets[0]
+        self.assertEqual(len([m for m in sock.sent if m["op"] == 3]), 1)
+        self.assertEqual(self.rest.proto_edits, [])
+        self.assertEqual(len(self.rest.dms), 1)
+        self.assertIn("Pong", self.rest.dms[0][1])
+        self.assertEqual(self.health.snapshot()["text"], "Still here")
+
+    async def test_periodic_refresh_resyncs_status_after_external_change(self):
+        self.rest.proto_settings = make_settings(
+            "online", "Always visible", data_version=3
+        )
+        self.conn.queue(HELLO, READY)
+        gateway = self.make_gateway(PresenceState("online", "Always visible"))
+        sock = None
+        task = None
+        try:
+            with patch("gateway.ws_connect", self.conn), patch(
+                "gateway.PRESENCE_REFRESH_SECONDS", 0.02
+            ):
+                task = asyncio.create_task(gateway.run_session())
+                for _ in range(300):
+                    await asyncio.sleep(0.01)
+                    if self.conn.sockets and self.rest.proto_gets >= 1:
+                        sock = self.conn.sockets[0]
+                        break
+                self.assertIsNotNone(sock)
+                self.assertEqual(self.rest.proto_edits, [])
+
+                # Another client overwrites the account settings with an expiring status.
+                self.rest.proto_settings = make_settings(
+                    "dnd", "Elsewhere", data_version=7, expiry=True
+                )
+                for _ in range(300):
+                    await asyncio.sleep(0.01)
+                    if self.rest.proto_edits:
+                        break
+                self.assertEqual(len(self.rest.proto_edits), 1)
+                encoded, version = self.rest.proto_edits[0]
+                self.assertEqual(version, 7)
+                self.assertTrue(
+                    settings_match_status(
+                        base64.b64decode(encoded), "online", "Always visible"
+                    )
+                )
+
+                before = len([m for m in sock.sent if m["op"] == 3])
+                await asyncio.sleep(0.12)
+                self.assertEqual(len(self.rest.proto_edits), 1)
+                self.assertGreater(len([m for m in sock.sent if m["op"] == 3]), before)
+                sock.inbox.put_nowait(json.dumps({"op": 7}))
+                await task
+        finally:
+            if task is not None and not task.done():
+                if sock is not None:
+                    sock.inbox.put_nowait(json.dumps({"op": 7}))
+                await task
 
     async def test_reconnect_after_socket_close(self):
         class ClosingFrame:
